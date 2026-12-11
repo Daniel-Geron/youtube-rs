@@ -1,0 +1,2161 @@
+//! App state, navigation, background requests and keyboard shortcuts. Drawing lives in
+//! `views.rs` (pages) and `watch.rs` (the player and the watch page).
+
+use crate::backend;
+use crate::ext::{self, Branding, SegAction, Segment, Votes};
+use crate::feed::{self, FeedEvent};
+use crate::images::{Images, Pool};
+use crate::player::{Options, Player, Wake};
+use crate::store::{self, Feed, Library, Settings, ThemePref};
+use crate::theme::{self, Pal};
+use crate::tools::{self, DlEvent, Format};
+use crate::yt::{self, Channel, ChannelItem, ChannelTab, Comments, Item, Link, Playlist, SearchFilter, Video, Watch};
+use egui::Key;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+pub enum Page {
+    Home,
+    Search(SearchPage),
+    Watch,
+    Channel(ChannelPage),
+    Playlist(PlaylistPage),
+    History(String),
+    WatchLater,
+    Subscriptions,
+    Downloads,
+    Settings,
+    /// your YouTube playlists (signed in)
+    Playlists,
+}
+
+impl Page {
+    pub fn same_kind(&self, o: &Page) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(o)
+    }
+}
+
+pub struct SearchPage {
+    pub query: String,
+    pub filter: SearchFilter,
+    pub page: yt::Page,
+    pub seq: u64,
+    pub loading: bool,
+    pub more_seq: u64,
+    pub error: Option<String>,
+}
+
+pub struct ChannelPage {
+    pub id: String,
+    pub tab: ChannelTab,
+    pub data: Option<Channel>,
+    pub seq: u64,
+    pub loading: bool,
+    pub more_seq: u64,
+    pub error: Option<String>,
+}
+
+pub struct PlaylistPage {
+    pub id: String,
+    pub data: Option<Playlist>,
+    pub seq: u64,
+    pub loading: bool,
+    pub more_seq: u64,
+    pub error: Option<String>,
+}
+
+/// The video that is playing (or was last opened) and everything loaded for it.
+pub struct Now {
+    pub video: Video,
+    pub watch: Option<Watch>,
+    pub watch_error: Option<String>,
+    pub votes: Option<Votes>,
+    pub segments: Vec<Segment>,
+    pub comments: Option<Comments>,
+    pub comments_loading: bool,
+    pub comments_newest: bool,
+    pub replies: HashMap<usize, Comments>,
+    pub desc_open: bool,
+    pub related_loading: bool,
+    pub list: Option<String>,
+    pub ended_seen: u64,
+    pub last_pos_save: Instant,
+    /// signed in: pings that put this video in your YouTube history
+    pub tracking: Option<yt::Tracking>,
+    pub last_track_ping: Instant,
+    /// furthest point reached
+    pub max_time: f64,
+    /// signed in: your rating of it
+    pub liked: Option<bool>,
+}
+
+/// Which feed from your account: `App::feeds[FEED_…]`.
+pub const FEED_RECS: usize = 0;
+pub const FEED_SUBS: usize = 1;
+pub const FEED_HISTORY: usize = 2;
+pub const FEED_PLAYLISTS: usize = 3;
+
+/// A feed from your account (recommendations, subscriptions, history, playlists), with
+/// infinite scroll.
+#[derive(Default)]
+pub struct AccountFeed {
+    pub page: yt::Page,
+    pub loading: bool,
+    pub more_loading: bool,
+    pub error: Option<String>,
+    pub loaded_at: Option<Instant>,
+    /// last frame it was on screen
+    pub shown_at: Option<Instant>,
+}
+
+impl AccountFeed {
+    /// Call when the feed is drawn. True when it should be (re)loaded: never loaded yet, or
+    /// over five minutes old when you come back to it (not while you're looking at it, so
+    /// the grid doesn't shift under you).
+    pub fn needs_load(&mut self) -> bool {
+        let returning = self.shown_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        self.shown_at = Some(Instant::now());
+        if self.loading {
+            return false;
+        }
+        match self.loaded_at {
+            None => self.error.is_none(),
+            Some(t) => returning && t.elapsed() > Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+pub enum Msg {
+    Search(u64, Result<yt::Page, String>),
+    More(u64, Result<yt::Page, String>),
+    Watch(String, Result<Watch, String>),
+    Related(String, Result<yt::Page, String>),
+    Votes(String, Option<Votes>),
+    Segments(String, Vec<Segment>),
+    Comments(String, Result<Comments, String>, bool),
+    Replies(String, usize, Result<Comments, String>),
+    Channel(u64, Result<Channel, String>),
+    Playlist(u64, Result<Playlist, String>),
+    Branding(String, Branding),
+    Suggest(String, Vec<String>),
+    OpenChannel(Result<String, String>),
+    Feed(FeedEvent),
+    Dl(DlEvent),
+    Imported(Result<Vec<(String, String)>, String>),
+    SubInfo(String, String, String),
+    /// (subscriptions feed?, more?, result)
+    Account(usize, bool, Result<yt::Page, String>),
+    SignedIn(Result<(), String>),
+    Tracking(String, Option<yt::Tracking>),
+    Me(Result<yt::Me, String>),
+    MyChannels(Result<Vec<ChannelItem>, String>),
+    /// a change to your account failed
+    AccountError(String),
+    /// a media key, headset button or Windows' media flyout
+    Media(crate::media::Press),
+}
+
+pub enum Act {
+    Play(Video, Option<f64>, Option<String>),
+    Channel(String),
+    ChannelUrl(String),
+    Playlist(String),
+    Search(String),
+    Go(Page),
+    Back,
+    Forward,
+    Download(Video, Format),
+    ToggleWatchLater(Video),
+    /// a video, and whether to stop recommending its whole channel
+    NotInterested(Video, bool),
+    MarkWatched(String),
+    Subscribe(ChannelItem),
+    Unsubscribe(String),
+    Copy(String),
+    Browser(String),
+    Seek(f64),
+    LoadComments(bool),
+    MoreComments,
+    Replies(usize),
+    PlayNext,
+    /// the video into its own always-on-top window, and back
+    PopOut,
+    PopIn,
+    /// a live stream from its beginning (true) or at the live edge
+    LiveFromStart(bool),
+    ImportFile,
+    ImportBrowser(&'static str),
+    RefreshFeed,
+    Theme(ThemePref),
+    SignIn(&'static str),
+    SignOut,
+    RefreshAccount(usize),
+    /// like (`Some(true)`), dislike or clear the rating of the playing video
+    Rate(Option<bool>),
+}
+
+pub struct DlJob {
+    pub id: u64,
+    pub title: String,
+    pub format: Format,
+    pub progress: f32,
+    pub converting: bool,
+    pub done: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+pub struct App {
+    pub ctx: egui::Context,
+    pub pal: Pal,
+    pub settings: Settings,
+    pub lib: Library,
+    pub feed: Feed,
+    pub feed_progress: Option<(usize, usize)>,
+    pub feed_unwatched: bool,
+    pub settings_dirty: bool,
+    pub lib_dirty: bool,
+    pub last_save: Instant,
+    pub images: Images,
+    pub pool: Pool,
+    pub player: Option<Player>,
+    pub player_error: Option<String>,
+    pub page: Page,
+    pub back: Vec<Page>,
+    /// pages left with Back, for Forward
+    pub forward: Vec<Page>,
+    pub search_text: String,
+    pub search_focus: bool,
+    /// the page on screen and when it appeared (it fades in)
+    pub page_key: String,
+    pub page_since: f64,
+    /// how far the page on screen has faded in (0..1)
+    pub page_fade: f32,
+    pub suggestions: Vec<String>,
+    pub sugg_for: String,
+    pub sugg_at: Instant,
+    pub tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    pub wake: Wake,
+    pub seq: u64,
+    pub now: Option<Now>,
+    pub fullscreen: bool,
+    pub brand: HashMap<String, Option<Branding>>,
+    pub downloads: Vec<DlJob>,
+    pub toast: Option<(String, Instant)>,
+    pub mouse_moved: Instant,
+    pub last_mouse: egui::Pos2,
+    /// speed before "R" reset (pressing R again goes back to it, like Video Speed Controller)
+    pub speed_before_reset: Option<f64>,
+    pub importing: bool,
+    pub missing: Vec<&'static str>,
+    pub sidebar_open: bool,
+    pub on_top: bool,
+    pub settings_section: usize,
+    pub video_rect: Option<egui::Rect>,
+    pub video_holes: Vec<egui::Rect>,
+    pub signed_in: bool,
+    pub signing_in: bool,
+    /// signed in: your name and picture
+    pub me: Option<yt::Me>,
+    /// Home when signed in: 0 = recommended, 1 = subscriptions
+    pub home_tab: usize,
+    pub feeds: [AccountFeed; 4],
+    /// History shows this app's own list instead of your YouTube history
+    pub history_local: bool,
+    /// the pop-out player window, when the video is in it
+    pub popout: Option<crate::popout::Popout>,
+    /// videos played this session, most recent last (so "next" never bounces back)
+    pub played: Vec<String>,
+    pub prefetched: std::collections::HashSet<String>,
+    /// the thumbnail under the mouse, since when
+    pub hovering: Option<(String, Instant)>,
+    pub warmed: bool,
+    /// Windows' media controls, once the window is there (`None` after trying: unavailable)
+    pub media: Option<crate::media::Media>,
+    pub media_tried: bool,
+}
+
+/// The speed shown in the video's corner: nothing at normal speed or with the overlay off.
+pub fn speed_label(on: bool, speed: f64) -> String {
+    if on && (speed - 1.0).abs() >= 0.005 { format!("{speed:.2}×") } else { String::new() }
+}
+
+pub fn spawn(tx: &Sender<Msg>, wake: &Wake, f: impl FnOnce() -> Msg + Send + 'static) {
+    let (tx, wake) = (tx.clone(), wake.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+        wake();
+    });
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context) -> App {
+        theme::setup_fonts(ctx);
+        theme::setup_style(ctx);
+        let (tx, rx) = channel();
+        let c2 = ctx.clone();
+        let wake: Wake = Arc::new(move || c2.request_repaint());
+        let pool = Pool::new(6);
+        crate::images::prune_cache();
+        let settings = store::load_settings();
+        let lib = store::load_library();
+        let feed = store::load_feed();
+        let mut app = App {
+            ctx: ctx.clone(),
+            pal: theme::pal(true),
+            images: Images::new(ctx, pool.clone()),
+            pool,
+            settings,
+            lib,
+            feed,
+            feed_progress: None,
+            feed_unwatched: false,
+            settings_dirty: false,
+            lib_dirty: false,
+            last_save: Instant::now(),
+            player: None,
+            player_error: None,
+            page: Page::Home,
+            back: vec![],
+            forward: vec![],
+            search_text: String::new(),
+            search_focus: false,
+            page_key: String::new(),
+            page_since: 0.0,
+            page_fade: 1.0,
+            suggestions: vec![],
+            sugg_for: String::new(),
+            sugg_at: Instant::now(),
+            tx,
+            rx,
+            wake,
+            seq: 0,
+            now: None,
+            fullscreen: false,
+            brand: HashMap::new(),
+            downloads: vec![],
+            toast: None,
+            mouse_moved: Instant::now(),
+            last_mouse: egui::Pos2::ZERO,
+            speed_before_reset: None,
+            importing: false,
+            missing: tools::missing(),
+            sidebar_open: true,
+            on_top: false,
+            settings_section: 0,
+            video_rect: None,
+            video_holes: vec![],
+            signed_in: false,
+            signing_in: false,
+            me: None,
+            home_tab: 0,
+            feeds: Default::default(),
+            history_local: false,
+            popout: None,
+            played: vec![],
+            prefetched: Default::default(),
+            hovering: None,
+            warmed: false,
+            media: None,
+            media_tried: false,
+        };
+        crate::auth::load();
+        crate::jsc::warm_up();
+        app.signed_in = crate::auth::signed_in();
+        if app.signed_in {
+            // last session's Home, shown at once while the fresh one loads
+            for k in [FEED_RECS, FEED_SUBS] {
+                app.feeds[k].page.items = load_feed_cache(k).into_iter().map(Item::Video).collect();
+            }
+            newest_first(&mut app.feeds[FEED_SUBS].page.items);
+            spawn(&app.tx, &app.wake, || Msg::Me(yt::me()));
+            spawn(&app.tx, &app.wake, || Msg::MyChannels(yt::my_channels()));
+        }
+        app.apply_theme();
+        if app.settings.always_on_top {
+            app.set_on_top(true);
+        }
+        // refresh the feed if it's older than 20 minutes
+        if !app.lib.subs.is_empty() && chrono::Utc::now().timestamp() - app.feed.updated > 20 * 60 {
+            app.refresh_feed();
+        }
+        app.fill_missing_avatars();
+        // command line: a YouTube link or search, `--page settings|subs|history|playlists`
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--page" => {
+                    i += 1;
+                    let p = match args.get(i).map(String::as_str) {
+                        Some("settings") => Some(Page::Settings),
+                        Some("subs") => Some(Page::Subscriptions),
+                        Some("history") => Some(Page::History(String::new())),
+                        Some("playlists") => Some(Page::Playlists),
+                        Some("later") => Some(Page::WatchLater),
+                        Some("downloads") => Some(Page::Downloads),
+                        _ => None,
+                    };
+                    if let Some(p) = p {
+                        app.page = p;
+                    }
+                }
+                "--search" => {
+                    i += 1;
+                    if let Some(q) = args.get(i).cloned() {
+                        app.act(Act::Search(q));
+                    }
+                }
+                "--section" => {
+                    i += 1;
+                    app.settings_section = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                a if a.contains("youtu") => {
+                    app.act(Act::Search(a.to_string()));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        // testing only: open full screen with the controls and a toast pinned on screen
+        if std::env::var_os("YT_TEST_FS").is_some() && app.now.is_some() {
+            app.set_fullscreen(true);
+            app.mouse_moved = Instant::now() + Duration::from_secs(60);
+            app.toast = Some(("Toast over the video".into(), Instant::now() + Duration::from_secs(60)));
+        }
+        app
+    }
+
+    pub fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    pub fn apply_theme(&self) {
+        self.ctx.set_theme(match self.settings.theme {
+            ThemePref::Dark => egui::ThemePreference::Dark,
+            ThemePref::Light => egui::ThemePreference::Light,
+            ThemePref::System => egui::ThemePreference::System,
+        });
+    }
+
+    pub fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
+        self.ctx.request_repaint_after(Duration::from_millis(3100));
+    }
+
+    pub fn set_on_top(&mut self, on: bool) {
+        self.on_top = on;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+    }
+
+    // ------------------------------------------------------------------ DeArrow
+
+    /// Title to show for a video (DeArrow's when available and enabled).
+    pub fn title_of<'a>(&mut self, v: &'a Video) -> std::borrow::Cow<'a, str> {
+        if self.settings.dearrow_titles {
+            if let Some(Some(b)) = self.brand_of(&v.id) {
+                if let Some(t) = &b.title {
+                    return std::borrow::Cow::Owned(t.clone());
+                }
+            }
+        }
+        std::borrow::Cow::Borrowed(&v.title)
+    }
+
+    pub fn thumb_of(&mut self, v: &Video) -> String {
+        if self.settings.dearrow_thumbs {
+            if let Some(Some(b)) = self.brand_of(&v.id) {
+                if let Some(t) = b.thumb_time {
+                    let url = ext::dearrow_thumb_url(&v.id, t);
+                    if !self.images.failed(&url) {
+                        return url;
+                    }
+                }
+            }
+        }
+        v.thumb_url()
+    }
+
+    fn brand_of(&mut self, id: &str) -> Option<Option<&Branding>> {
+        if !self.settings.dearrow_titles && !self.settings.dearrow_thumbs {
+            return None;
+        }
+        if !self.brand.contains_key(id) {
+            self.brand.insert(id.to_string(), None);
+            let (id, tx, wake) = (id.to_string(), self.tx.clone(), self.wake.clone());
+            self.pool.push(move || {
+                let b = ext::branding(&id);
+                let _ = tx.send(Msg::Branding(id, b));
+                wake();
+            });
+        }
+        self.brand.get(id).map(|b| b.as_ref())
+    }
+
+    // ------------------------------------------------------------------ filters (Unhook)
+
+    pub fn show_video(&self, v: &Video, feed: bool) -> bool {
+        if self.lib.hidden.contains(&v.id) {
+            return false;
+        }
+        if self.settings.hide_shorts && v.short {
+            return false;
+        }
+        if self.settings.hide_live && v.live {
+            return false;
+        }
+        if feed && (self.settings.hide_watched || self.feed_unwatched) && self.lib.watched(&v.id) {
+            return false;
+        }
+        true
+    }
+
+    pub fn show_item(&self, i: &Item) -> bool {
+        match i {
+            Item::Video(v) => self.show_video(v, false),
+            Item::Playlist(p) => !(p.mix && self.settings.hide_mixes),
+            Item::Channel(_) => true,
+        }
+    }
+
+    // ------------------------------------------------------------------ navigation
+
+    pub fn go(&mut self, page: Page) {
+        if matches!(self.page, Page::Watch) && matches!(page, Page::Watch) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.page, page);
+        // re-opening the same simple page doesn't stack up history
+        let simple = matches!(old, Page::Home | Page::WatchLater | Page::Subscriptions | Page::Downloads | Page::Settings | Page::History(_) | Page::Playlists);
+        if !(simple && old.same_kind(&self.page)) {
+            self.forward.clear();
+            self.back.push(old);
+            if self.back.len() > 40 {
+                self.back.remove(0);
+            }
+        }
+        if !matches!(self.page, Page::Watch) {
+            self.leave_watch();
+        }
+        self.sync_search_text();
+    }
+
+    /// The search box shows the query of the search page on screen, and is empty elsewhere
+    /// (not a stale query or a pasted link), unless you're typing in it.
+    fn sync_search_text(&mut self) {
+        if self.search_focus_active() {
+            return;
+        }
+        self.search_text = match &self.page {
+            Page::Search(s) => s.query.clone(),
+            _ => String::new(),
+        };
+    }
+
+    pub fn go_back(&mut self) {
+        if self.fullscreen {
+            self.set_fullscreen(false);
+            return;
+        }
+        let Some(mut p) = self.back.pop() else {
+            if !matches!(self.page, Page::Home) {
+                self.page = Page::Home;
+                self.leave_watch();
+            }
+            return;
+        };
+        // a page whose answer arrived while it was in the back stack: load it again
+        match &mut p {
+            Page::Search(s) if s.page.items.is_empty() && s.error.is_none() => {
+                s.loading = false;
+            }
+            Page::Channel(c) if c.data.is_none() => c.loading = false,
+            Page::Playlist(c) if c.data.is_none() => c.loading = false,
+            Page::Watch if self.now.is_none() => p = Page::Home,
+            _ => {}
+        }
+        let left = std::mem::replace(&mut self.page, p);
+        self.forward.push(left);
+        if self.forward.len() > 40 {
+            self.forward.remove(0);
+        }
+        if !matches!(self.page, Page::Watch) {
+            self.leave_watch();
+        }
+        self.sync_search_text();
+    }
+
+    pub fn go_forward(&mut self) {
+        let Some(mut p) = self.forward.pop() else { return };
+        match &mut p {
+            Page::Search(s) if s.page.items.is_empty() && s.error.is_none() => s.loading = false,
+            Page::Channel(c) if c.data.is_none() => c.loading = false,
+            Page::Playlist(c) if c.data.is_none() => c.loading = false,
+            Page::Watch if self.now.is_none() => p = Page::Home,
+            _ => {}
+        }
+        let left = std::mem::replace(&mut self.page, p);
+        self.back.push(left);
+        if !matches!(self.page, Page::Watch) {
+            self.leave_watch();
+        }
+        self.sync_search_text();
+    }
+
+    fn leave_watch(&mut self) {
+        if self.fullscreen {
+            self.set_fullscreen(false);
+        }
+        if !self.settings.miniplayer {
+            if let Some(p) = &self.player {
+                p.set("pause", json!(true));
+            }
+        }
+    }
+
+    pub fn set_fullscreen(&mut self, on: bool) {
+        if on {
+            self.pop_in();
+        }
+        self.fullscreen = on;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        // keep mpv's corner text (speed) below our full-screen title bar
+        if let Some(p) = &self.player {
+            p.set("osd-margin-y", json!(if on { 66 } else { 12 }));
+        }
+        self.mouse_moved = Instant::now();
+    }
+
+    /// Moves the video into the always-on-top pop-out window.
+    pub fn pop_out(&mut self) {
+        if self.popout.is_some() {
+            return;
+        }
+        if self.fullscreen {
+            self.set_fullscreen(false);
+        }
+        let main = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(p) = &self.player else { return };
+        self.popout = crate::popout::Popout::open(p.host(), main, self.settings.popout_rect, self.wake.clone());
+    }
+
+    /// Puts the video back into the app.
+    pub fn pop_in(&mut self) {
+        if let Some(po) = self.popout.take() {
+            po.close();
+        }
+        if let Some(p) = &mut self.player {
+            p.replace_next();
+        }
+    }
+
+    /// Plays the current live stream from its beginning, or at the live edge.
+    pub fn live_mode(&mut self, from_start: bool, start: f64) {
+        let Some(id) = self.now.as_ref().map(|n| n.video.id.clone()) else { return };
+        let fmt = self.settings.ytdl_format();
+        let mut pref = self.settings.stream_pref();
+        pref.live_from_start = from_start;
+        let opts = self.player_opts();
+        let wake = self.wake.clone();
+        if let Some(p) = &mut self.player {
+            let segs = p.snapshot(|s| s.segments.clone());
+            if let Err(e) = p.load(&id, start, &fmt, pref, &opts, segs, wake) {
+                self.player_error = Some(e);
+            }
+            p.osd(if from_start { "From the start" } else { "Live" });
+        }
+    }
+
+    pub fn close_video(&mut self) {
+        self.pop_in();
+        self.save_position();
+        if let Some(p) = &mut self.player {
+            p.stop();
+            p.shut_down();
+        }
+        self.now = None;
+        if matches!(self.page, Page::Watch) {
+            self.go_back();
+        }
+    }
+
+    /// Tells Windows' media controls what's playing, every frame (they're cheap when nothing changed).
+    fn sync_media(&mut self) {
+        if !self.media_tried {
+            let hwnd = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if hwnd == 0 {
+                return;
+            }
+            self.media_tried = true;
+            self.media = crate::media::Media::new(hwnd, self.tx.clone(), self.wake.clone());
+        }
+        let Some(media) = &mut self.media else { return };
+        let Some(now) = &self.now else {
+            media.sync(None, false, 0.0, 0.0);
+            return;
+        };
+        let (playing, pos, len) = self.player.as_ref().map_or((false, 0.0, 0.0), |p| p.snapshot(|s| (!s.paused && !s.loading, s.time, s.duration)));
+        let title = now.watch.as_ref().map(|w| w.video.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&now.video.title);
+        let channel = now.watch.as_ref().map(|w| w.video.channel.as_str()).filter(|c| !c.is_empty()).unwrap_or(&now.video.channel);
+        let len = if len > 0.0 { len } else { now.video.duration_secs() };
+        media.sync(Some((&now.video.id, title, channel)), playing, pos, len);
+    }
+
+    /// A media key, headset button or Windows' media flyout.
+    fn media_press(&mut self, press: crate::media::Press) {
+        use crate::media::Press;
+        if self.now.is_none() {
+            return;
+        }
+        match press {
+            Press::Next => self.act(Act::PlayNext),
+            Press::Previous => {
+                let t = self.player.as_ref().map_or(0.0, |p| p.snapshot(|s| s.time));
+                // like a music player: back to the start, or from near it, the video before
+                let before = self.played.iter().rev().nth(1).cloned();
+                let prev = before.filter(|_| t < 5.0).and_then(|id| self.lib.history.iter().find(|h| h.video.id == id).map(|h| h.video.clone()));
+                match prev {
+                    Some(v) => self.play(v, Some(0.0), None),
+                    None => {
+                        if let Some(p) = &self.player {
+                            p.seek_to(0.0);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let Some(p) = &self.player else { return };
+                match press {
+                    Press::Toggle => p.toggle_pause(),
+                    Press::Play => p.set("pause", json!(false)),
+                    Press::Pause => p.set("pause", json!(true)),
+                    Press::SeekTo(t) => p.seek_to(t),
+                    Press::SeekBy(d) => p.seek_by(d),
+                    Press::Next | Press::Previous => {}
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ requests
+
+    pub fn ensure_loaded(&mut self) {
+        let mut want: Option<Box<dyn FnOnce(&mut App)>> = None;
+        match &mut self.page {
+            Page::Search(s) if !s.loading && s.page.items.is_empty() && s.error.is_none() => {
+                s.loading = true;
+                let (q, f) = (s.query.clone(), s.filter);
+                want = Some(Box::new(move |app: &mut App| {
+                    let seq = app.next_seq();
+                    if let Page::Search(s) = &mut app.page {
+                        s.seq = seq;
+                    }
+                    spawn(&app.tx, &app.wake, move || Msg::Search(seq, yt::search(&q, f)));
+                }));
+            }
+            Page::Channel(c) if !c.loading && c.data.is_none() && c.error.is_none() => {
+                c.loading = true;
+                let (id, tab) = (c.id.clone(), c.tab);
+                want = Some(Box::new(move |app: &mut App| {
+                    let seq = app.next_seq();
+                    if let Page::Channel(c) = &mut app.page {
+                        c.seq = seq;
+                    }
+                    spawn(&app.tx, &app.wake, move || Msg::Channel(seq, yt::channel(&id, tab)));
+                }));
+            }
+            Page::Playlist(p) if !p.loading && p.data.is_none() && p.error.is_none() => {
+                p.loading = true;
+                let id = p.id.clone();
+                want = Some(Box::new(move |app: &mut App| {
+                    let seq = app.next_seq();
+                    if let Page::Playlist(p) = &mut app.page {
+                        p.seq = seq;
+                    }
+                    spawn(&app.tx, &app.wake, move || Msg::Playlist(seq, yt::playlist(&id)));
+                }));
+            }
+            _ => {}
+        }
+        if let Some(f) = want {
+            f(self);
+        }
+    }
+
+    pub fn load_more_related(&mut self) {
+        let Some(now) = &mut self.now else { return };
+        if now.related_loading {
+            return;
+        }
+        let Some(token) = now.watch.as_ref().and_then(|w| w.related.cont.clone()) else { return };
+        now.related_loading = true;
+        let id = now.video.id.clone();
+        spawn(&self.tx, &self.wake, move || Msg::Related(id, yt::more("next", &token)));
+    }
+
+    pub fn refresh_feed(&mut self) {
+        if self.feed_progress.is_some() || self.lib.subs.is_empty() {
+            return;
+        }
+        self.feed_progress = Some((0, self.lib.subs.len()));
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let (ftx, frx) = channel();
+        feed::refresh(self.lib.subs.clone(), ftx, move || wake());
+        std::thread::spawn(move || {
+            while let Ok(e) = frx.recv() {
+                let _ = tx.send(Msg::Feed(e));
+            }
+        });
+    }
+
+    /// Channels imported without a picture get theirs from the channel page.
+    fn fill_missing_avatars(&mut self) {
+        let need: Vec<String> = self.lib.subs.iter().filter(|s| s.avatar.is_empty()).map(|s| s.id.clone()).take(400).collect();
+        if need.is_empty() {
+            return;
+        }
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        for id in need {
+            let (tx, wake) = (tx.clone(), wake.clone());
+            self.pool.push(move || {
+                if let Ok(c) = yt::channel(&id, ChannelTab::Videos) {
+                    let _ = tx.send(Msg::SubInfo(id, c.info.name, c.info.avatar));
+                    wake();
+                }
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------ playback
+
+    fn player_opts(&self) -> Options {
+        let speed = if self.settings.remember_speed { self.settings.last_speed } else { self.settings.default_speed };
+        Options { captions: self.settings.captions, volume: self.settings.volume, speed, hwdec: self.settings.hwdec, screenshot_dir: self.settings.screenshots() }
+    }
+
+    /// Looks up a video's streams ahead of time (hovered thumbnails, the next video), so it
+    /// starts instantly when clicked.
+    pub fn prefetch(&mut self, id: &str) {
+        if self.prefetched.len() > 400 {
+            self.prefetched.clear();
+        }
+        // only thumbnails the pointer rests on: sweeping across a grid looked up every video
+        // passed over, and that much traffic gets a connection YouTube's "are you a bot" check
+        match &self.hovering {
+            Some((h, since)) if h == id => {
+                if since.elapsed() > Duration::from_millis(150) && self.prefetched.insert(id.to_string()) {
+                    crate::streams::prefetch(id, None);
+                }
+                // resting longer: get it fully ready (yt-dlp too, when needed)
+                if since.elapsed() > Duration::from_millis(1000) && self.prefetched.insert(format!("{id}+")) {
+                    crate::streams::prefetch(id, Some(&self.settings.ytdl_format()));
+                }
+                if self.prefetched.contains(&format!("{id}+")) {
+                    return;
+                }
+                self.ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            _ => {
+                self.hovering = Some((id.to_string(), Instant::now()));
+                self.ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+    }
+
+    /// Loads (or refreshes) a feed from your account.
+    pub fn load_account_feed(&mut self, kind: usize, more: bool) {
+        if !self.signed_in {
+            return;
+        }
+        let f = &mut self.feeds[kind];
+        if f.loading || (more && f.more_loading) {
+            return;
+        }
+        let token = if more {
+            match f.page.cont.clone() {
+                Some(t) => Some(t),
+                None => return,
+            }
+        } else {
+            None
+        };
+        if more {
+            f.more_loading = true;
+        } else {
+            f.loading = true;
+            f.error = None;
+        }
+        spawn(&self.tx, &self.wake, move || {
+            let r = match token {
+                Some(t) => yt::more("browse", &t),
+                None => match kind {
+                    FEED_SUBS => yt::subscriptions_feed(),
+                    FEED_HISTORY => yt::history_feed(),
+                    FEED_PLAYLISTS => yt::my_playlists(),
+                    _ => yt::home(),
+                },
+            };
+            Msg::Account(kind, more, r)
+        });
+    }
+
+    /// Runs a change to your YouTube account in the background; tells you if it failed.
+    fn account_change(&self, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = f() {
+                let _ = tx.send(Msg::AccountError(e));
+                wake();
+            }
+        });
+    }
+
+    /// Reports how far you got to YouTube's watch history (signed in).
+    fn report_watch_time(&mut self) {
+        let cur = self.player.as_ref().map(|p| p.snapshot(|s| (s.video_id.clone(), s.time)));
+        let Some(now) = &mut self.now else { return };
+        if let Some((id, t)) = cur.filter(|(id, _)| *id == now.video.id) {
+            let _ = id;
+            now.max_time = now.max_time.max(t);
+        }
+        let Some(t) = now.tracking.clone() else { return };
+        let upto = now.max_time;
+        now.last_track_ping = Instant::now();
+        if upto > 1.0 {
+            std::thread::spawn(move || t.watched(upto));
+        }
+    }
+
+    fn segment_actions(&self, segs: &[Segment]) -> Vec<(Segment, SegAction)> {
+        segs.iter().map(|s| (s.clone(), self.settings.sb_action(s.category))).filter(|(_, a)| *a != SegAction::Off).collect()
+    }
+
+    pub fn play(&mut self, video: Video, start: Option<f64>, list: Option<String>) {
+        self.save_position();
+        self.report_watch_time();
+        let id = video.id.clone();
+        self.played.retain(|p| *p != id);
+        self.played.push(id.clone());
+        if self.played.len() > 200 {
+            self.played.remove(0);
+        }
+        if !matches!(self.page, Page::Watch) {
+            self.go(Page::Watch);
+        }
+        // resume where you left off
+        let start = start.unwrap_or_else(|| {
+            if !self.settings.resume {
+                return 0.0;
+            }
+            match self.lib.positions.get(&id) {
+                Some((pos, dur)) if *pos > 10.0 && (*dur <= 0.0 || pos / dur < 0.95) => (pos - 2.0).max(0.0),
+                _ => 0.0,
+            }
+        });
+        let same_list = self.now.as_ref().and_then(|n| n.list.clone());
+        let list = list.or(same_list.filter(|_| self.now.as_ref().and_then(|n| n.watch.as_ref()).and_then(|w| w.playlist.as_ref()).map(|p| p.videos.iter().any(|v| v.id == id)).unwrap_or(false)));
+        self.now = Some(Now {
+            video: video.clone(),
+            watch: None,
+            watch_error: None,
+            votes: None,
+            segments: vec![],
+            comments: None,
+            comments_loading: false,
+            comments_newest: false,
+            replies: HashMap::new(),
+            desc_open: false,
+            related_loading: false,
+            list: list.clone(),
+            ended_seen: 0,
+            last_pos_save: Instant::now(),
+            tracking: None,
+            last_track_ping: Instant::now(),
+            max_time: 0.0,
+            liked: None,
+        });
+        self.lib.add_history(&video);
+        self.lib_dirty = true;
+
+        // the player
+        let hwnd = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+        if self.player.is_none() && hwnd != 0 {
+            self.player = Some(Player::new(hwnd));
+        }
+        let fmt = self.settings.ytdl_format();
+        let pref = self.settings.stream_pref();
+        let opts = self.player_opts();
+        let wake = self.wake.clone();
+        if let Some(p) = &mut self.player {
+            match p.load(&id, start, &fmt, pref, &opts, vec![], wake) {
+                Ok(()) => {
+                    self.player_error = None;
+                    p.set("loop-file", json!(if self.settings.loop_video { "inf" } else { "no" }));
+                    p.set("sid", json!(if self.settings.captions { "auto" } else { "no" }));
+                    let sp = p.snapshot(|s| s.speed);
+                    p.set("osd-msg1", json!(speed_label(self.settings.speed_overlay, sp)));
+                }
+                Err(e) => self.player_error = Some(e),
+            }
+        }
+
+        // page data, dislikes, SponsorBlock segments
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let (i1, l1) = (id.clone(), list.clone());
+        spawn(&tx, &wake, move || Msg::Watch(i1.clone(), yt::watch(&i1, l1.as_deref())));
+        if self.settings.dislikes {
+            let i2 = id.clone();
+            spawn(&tx, &wake, move || Msg::Votes(i2.clone(), ext::votes(&i2)));
+        }
+        if self.settings.sponsorblock {
+            let i3 = id.clone();
+            spawn(&tx, &wake, move || Msg::Segments(i3.clone(), ext::segments(&i3)));
+        }
+        if self.signed_in && self.settings.yt_history {
+            let i4 = id.clone();
+            spawn(&tx, &wake, move || {
+                let t = yt::tracking(&i4);
+                if let Some(t) = &t {
+                    t.started();
+                }
+                Msg::Tracking(i4.clone(), t)
+            });
+        }
+    }
+
+    pub fn save_position(&mut self) {
+        let Some(now) = &self.now else { return };
+        let Some(p) = &self.player else { return };
+        let (id, t, d) = p.snapshot(|s| (s.video_id.clone(), s.time, s.duration));
+        if id == now.video.id && t > 0.0 {
+            let d = if d > 0.0 { d } else { now.video.duration_secs() };
+            self.lib.positions.insert(id, (t, d));
+            self.lib_dirty = true;
+        }
+    }
+
+    pub fn reload_current(&mut self) {
+        let Some(now) = &self.now else { return };
+        let t = self.player.as_ref().map(|p| p.snapshot(|s| s.time)).unwrap_or(0.0);
+        let (v, list) = (now.video.clone(), now.list.clone());
+        let segs = now.segments.clone();
+        self.play(v, Some(t), list);
+        if let Some(n) = &mut self.now {
+            n.segments = segs.clone();
+        }
+        let acts = self.segment_actions(&segs);
+        if let Some(p) = &self.player {
+            p.set_segments(acts);
+        }
+    }
+
+    /// What plays after this one: the next video of the playlist, else YouTube's own
+    /// autoplay pick (personal when signed in), else the first related video. Never one you
+    /// played recently, so "next" can't bounce between two videos.
+    pub fn next_video(&self) -> Option<(Video, Option<String>)> {
+        let now = self.now.as_ref()?;
+        let w = now.watch.as_ref()?;
+        if let Some(pl) = &w.playlist {
+            let i = pl.videos.iter().position(|v| v.id == now.video.id)?;
+            return pl.videos.get(i + 1).map(|v| (v.clone(), Some(pl.id.clone())));
+        }
+        let recent = |id: &str| id == now.video.id || self.played.iter().any(|p| p == id) || self.lib.history.iter().take(50).any(|h| h.video.id == id);
+        let ok = |v: &Video| !v.live && !v.short && !recent(&v.id) && !self.lib.watched(&v.id) && self.show_video(v, false);
+        let related = || w.related.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v) } else { None });
+        if let Some(id) = &w.autoplay {
+            if let Some(v) = related().find(|v| &v.id == id).filter(|v| ok(v)) {
+                return Some((v.clone(), None));
+            }
+            if !recent(id) && !self.lib.watched(id) && !related().any(|v| &v.id == id) {
+                return Some((Video { id: id.clone(), ..Default::default() }, None));
+            }
+        }
+        related().find(|v| ok(v)).or_else(|| related().find(|v| !v.live && !recent(&v.id))).map(|v| (v.clone(), None))
+    }
+
+    pub fn set_speed(&mut self, s: f64) {
+        let s = (s * 100.0).round() / 100.0;
+        let s = s.clamp(0.07, 16.0);
+        if let Some(p) = &self.player {
+            p.set("speed", json!(s));
+            if self.settings.speed_overlay {
+                p.set("osd-msg1", json!(speed_label(true, s)));
+                if (s - 1.0).abs() < 0.005 {
+                    p.osd("Speed 1.00×");
+                }
+            } else {
+                p.osd(&format!("Speed {s:.2}×"));
+            }
+        }
+        if self.settings.remember_speed {
+            self.settings.last_speed = s;
+            self.settings_dirty = true;
+        }
+    }
+
+    pub fn change_volume(&mut self, dv: f64) {
+        let Some(p) = &self.player else { return };
+        let v = (p.snapshot(|s| s.volume) + dv).clamp(0.0, 130.0).round();
+        p.set("volume", json!(v));
+        p.set("mute", json!(false));
+        p.bezel(crate::bezel::Bezel::Volume(v, false));
+        self.settings.volume = v.min(100.0);
+        self.settings_dirty = true;
+    }
+
+    pub fn current_speed(&self) -> f64 {
+        self.player.as_ref().map(|p| p.snapshot(|s| s.speed)).unwrap_or(1.0)
+    }
+
+    pub fn screenshot(&mut self) {
+        let dir = self.settings.screenshots();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Some(p) = &self.player {
+            let id = p.snapshot(|s| s.video_id.clone());
+            let t = p.snapshot(|s| s.time);
+            let file = dir.join(format!("{id} {:02}-{:02}-{:02}.png", (t / 3600.0) as u32, (t / 60.0) as u32 % 60, t as u32 % 60));
+            p.command(json!(["screenshot-to-file", file.to_string_lossy(), "video"]));
+            p.osd("Screenshot saved");
+        }
+        self.toast(format!("Screenshot saved to {}", dir.display()));
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    pub fn act(&mut self, a: Act) {
+        match a {
+            Act::Play(v, t, list) => self.play(v, t, list),
+            Act::Channel(id) => self.go(Page::Channel(ChannelPage { id, tab: ChannelTab::Videos, data: None, seq: 0, loading: false, more_seq: 0, error: None })),
+            Act::ChannelUrl(url) => {
+                spawn(&self.tx, &self.wake, move || Msg::OpenChannel(yt::resolve_channel(&url)));
+            }
+            Act::Playlist(id) => self.go(Page::Playlist(PlaylistPage { id, data: None, seq: 0, loading: false, more_seq: 0, error: None })),
+            Act::Search(q) => {
+                let q = q.trim().to_string();
+                if q.is_empty() {
+                    return;
+                }
+                self.suggestions.clear();
+                match yt::parse_link(&q) {
+                    Some(Link::Video { id, t, list }) => {
+                        let v = Video { id, ..Default::default() };
+                        self.play(v, (t > 0.0).then_some(t), list);
+                    }
+                    Some(Link::Channel(id)) => self.act(Act::Channel(id)),
+                    Some(Link::ChannelUrl(u)) => self.act(Act::ChannelUrl(u)),
+                    Some(Link::Playlist(id)) => self.act(Act::Playlist(id)),
+                    None => {
+                        self.lib.add_search(&q);
+                        self.lib_dirty = true;
+                        self.search_text = q.clone();
+                        self.go(Page::Search(SearchPage { query: q, filter: SearchFilter::All, page: Default::default(), seq: 0, loading: false, more_seq: 0, error: None }));
+                    }
+                }
+            }
+            Act::Go(p) => self.go(p),
+            Act::Back => self.go_back(),
+            Act::Forward => self.go_forward(),
+            Act::Download(v, fmt) => {
+                let id = self.next_seq();
+                let title = if v.title.is_empty() { v.id.clone() } else { v.title.clone() };
+                self.downloads.insert(0, DlJob { id, title: title.clone(), format: fmt, progress: 0.0, converting: false, done: None, error: None });
+                let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                let (dtx, drx) = channel();
+                tools::download(id, v.url(), fmt, self.settings.downloads(), dtx, move || wake());
+                std::thread::spawn(move || {
+                    while let Ok(e) = drx.recv() {
+                        let _ = tx.send(Msg::Dl(e));
+                    }
+                });
+                self.toast(format!("Downloading {} as {}", title, if fmt == Format::Mp3 { "MP3" } else { "MP4" }));
+            }
+            Act::ToggleWatchLater(v) => {
+                let add = !self.lib.watch_later.iter().any(|w| w.id == v.id);
+                let id = v.id.clone();
+                if add {
+                    self.lib.watch_later.insert(0, v);
+                    self.toast("Saved to Watch later");
+                } else {
+                    self.lib.watch_later.retain(|w| w.id != id);
+                    self.toast("Removed from Watch later");
+                }
+                self.lib_dirty = true;
+                if self.signed_in {
+                    self.account_change(move || yt::watch_later(&id, add));
+                }
+            }
+            Act::Rate(r) => {
+                let Some(now) = &mut self.now else { return };
+                now.liked = r;
+                let id = now.video.id.clone();
+                self.toast(match r {
+                    Some(true) => "Added to Liked videos",
+                    Some(false) => "You disliked this video",
+                    None => "Rating removed",
+                });
+                self.account_change(move || yt::rate(&id, r));
+            }
+            Act::NotInterested(v, channel) => {
+                // tell YouTube too, so your recommendations learn from it
+                let token = v.feedback.as_ref().map(|t| if channel { t.1.clone() } else { t.0.clone() }).filter(|t| !t.is_empty());
+                if let (true, Some(t)) = (self.signed_in, token) {
+                    self.account_change(move || yt::feedback(&t));
+                }
+                if channel {
+                    let ch = v.channel_id.clone();
+                    for f in &mut self.feeds {
+                        f.page.items.retain(|i| !matches!(i, Item::Video(x) if !ch.is_empty() && x.channel_id == ch));
+                    }
+                    self.toast(format!("You won't be recommended {} again.", v.channel));
+                } else {
+                    self.toast("Video removed. You won't see it in your feed again.");
+                }
+                self.lib.hidden.insert(v.id);
+                self.lib_dirty = true;
+            }
+            Act::MarkWatched(id) => {
+                let d = self.feed.videos.iter().find(|v| v.id == id).map(|v| v.duration_secs()).unwrap_or(1.0).max(1.0);
+                self.lib.positions.insert(id, (d, d));
+                self.lib_dirty = true;
+            }
+            Act::Subscribe(c) => {
+                if self.signed_in {
+                    let id = c.id.clone();
+                    self.account_change(move || yt::subscribe(&id, true));
+                    if let Some(w) = self.now.as_mut().and_then(|n| n.watch.as_mut()).filter(|w| w.video.channel_id == c.id) {
+                        w.subscribed = Some(true);
+                    }
+                }
+                if !self.lib.subscribed(&c.id) {
+                    let name = c.name.clone();
+                    self.lib.subs.push(c);
+                    self.lib.subs.sort_by_key(|s| s.name.to_lowercase());
+                    self.lib_dirty = true;
+                    self.toast(format!("Subscribed to {name}"));
+                    self.feed.updated = 0;
+                    self.refresh_feed();
+                }
+            }
+            Act::Unsubscribe(id) => {
+                if self.signed_in {
+                    let i2 = id.clone();
+                    self.account_change(move || yt::subscribe(&i2, false));
+                    if let Some(w) = self.now.as_mut().and_then(|n| n.watch.as_mut()).filter(|w| w.video.channel_id == id) {
+                        w.subscribed = Some(false);
+                    }
+                }
+                self.lib.subs.retain(|s| s.id != id);
+                self.feed.videos.retain(|v| v.channel_id != id);
+                store::save_feed(&self.feed);
+                self.lib_dirty = true;
+                self.toast("Unsubscribed");
+            }
+            Act::Copy(s) => {
+                self.ctx.copy_text(s);
+                self.toast("Link copied");
+            }
+            Act::Browser(url) => {
+                let _ = open::that(url);
+            }
+            Act::Seek(t) => {
+                if let Some(p) = &self.player {
+                    p.seek_to(t);
+                    p.set("pause", json!(false));
+                }
+            }
+            Act::LoadComments(newest) => self.load_comments(newest),
+            Act::MoreComments => self.more_comments(),
+            Act::Replies(i) => self.load_replies(i),
+            Act::PlayNext => {
+                if let Some((v, list)) = self.next_video() {
+                    self.play(v, None, list);
+                }
+            }
+            Act::ImportFile => {
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                self.importing = true;
+                std::thread::spawn(move || {
+                    let r = match crate::sys::pick_file() {
+                        Some(path) => match std::fs::read(&path) {
+                            Ok(b) => {
+                                let subs = store::parse_subscription_file(&b);
+                                if subs.is_empty() { Err("No channels found in that file.".to_string()) } else { Ok(subs) }
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        None => Ok(vec![]),
+                    };
+                    let _ = tx.send(Msg::Imported(r));
+                    wake();
+                });
+            }
+            Act::ImportBrowser(b) => {
+                self.importing = true;
+                spawn(&self.tx, &self.wake, move || Msg::Imported(tools::subscriptions_from_browser(b)));
+            }
+            Act::RefreshFeed => self.refresh_feed(),
+            Act::SignIn(b) => {
+                self.signing_in = true;
+                spawn(&self.tx, &self.wake, move || Msg::SignedIn(crate::auth::sign_in(b)));
+            }
+            Act::SignOut => {
+                crate::auth::sign_out();
+                self.signed_in = false;
+                self.me = None;
+                self.feeds = Default::default();
+                for k in [FEED_RECS, FEED_SUBS] {
+                    let _ = std::fs::remove_file(feed_cache_path(k));
+                }
+                self.toast("Signed out. Your cookies were deleted from this app.");
+            }
+            Act::RefreshAccount(kind) => self.load_account_feed(kind, false),
+            Act::PopOut => self.pop_out(),
+            Act::PopIn => self.pop_in(),
+            Act::LiveFromStart(on) => self.live_mode(on, 0.0),
+            Act::Theme(t) => {
+                self.settings.theme = t;
+                self.settings_dirty = true;
+                self.apply_theme();
+            }
+        }
+    }
+
+    fn load_comments(&mut self, newest: bool) {
+        let Some(now) = &mut self.now else { return };
+        let token = if newest != now.comments_newest {
+            now.comments.as_ref().and_then(|c| if newest { c.sort_new.clone() } else { c.sort_top.clone() })
+        } else {
+            now.watch.as_ref().and_then(|w| w.comments_cont.clone())
+        };
+        let Some(token) = token else { return };
+        now.comments_newest = newest;
+        now.comments_loading = true;
+        now.replies.clear();
+        let id = now.video.id.clone();
+        spawn(&self.tx, &self.wake, move || Msg::Comments(id, yt::comments(&token), false));
+    }
+
+    fn more_comments(&mut self) {
+        let Some(now) = &mut self.now else { return };
+        if now.comments_loading {
+            return;
+        }
+        let Some(token) = now.comments.as_ref().and_then(|c| c.cont.clone()) else { return };
+        now.comments_loading = true;
+        let id = now.video.id.clone();
+        spawn(&self.tx, &self.wake, move || Msg::Comments(id, yt::comments(&token), true));
+    }
+
+    fn load_replies(&mut self, i: usize) {
+        let Some(now) = &mut self.now else { return };
+        if now.replies.remove(&i).is_some() {
+            return; // toggled closed
+        }
+        let Some(token) = now.comments.as_ref().and_then(|c| c.items.get(i)).and_then(|c| c.replies_cont.clone()) else { return };
+        now.replies.insert(i, Comments::default());
+        let id = now.video.id.clone();
+        spawn(&self.tx, &self.wake, move || Msg::Replies(id, i, yt::comments(&token)));
+    }
+
+    // ------------------------------------------------------------------ messages
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Media(press) => self.media_press(press),
+            Msg::Search(seq, r) => {
+                if let Some(Page::Search(s)) = self.find_page(|p| matches!(p, Page::Search(s) if s.seq == seq)) {
+                    s.loading = false;
+                    match r {
+                        Ok(p) => {
+                            s.page = p;
+                            if s.page.items.is_empty() {
+                                s.error = Some("No results.".into());
+                            }
+                        }
+                        Err(e) => s.error = Some(e),
+                    }
+                }
+            }
+            Msg::More(seq, r) => {
+                let page = self.find_page(|p| match p {
+                    Page::Search(s) => s.more_seq == seq,
+                    Page::Channel(c) => c.more_seq == seq,
+                    Page::Playlist(c) => c.more_seq == seq,
+                    _ => false,
+                });
+                let target = match page {
+                    Some(Page::Search(s)) => {
+                        s.more_seq = 0;
+                        Some(&mut s.page)
+                    }
+                    Some(Page::Channel(c)) => {
+                        c.more_seq = 0;
+                        c.data.as_mut().map(|d| &mut d.videos)
+                    }
+                    Some(Page::Playlist(c)) => {
+                        c.more_seq = 0;
+                        c.data.as_mut().map(|d| &mut d.page)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    match r {
+                        Ok(p) => {
+                            let ids: std::collections::HashSet<String> = t.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
+                            t.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
+                            t.cont = p.cont;
+                        }
+                        Err(_) => t.cont = None,
+                    }
+                }
+            }
+            Msg::Watch(id, r) => {
+                let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) else { return };
+                match r {
+                    Ok(w) => {
+                        // fill in what the link didn't tell us
+                        let v = &mut now.video;
+                        if v.title.is_empty() {
+                            v.title = w.video.title.clone();
+                        }
+                        if v.channel.is_empty() {
+                            v.channel = w.video.channel.clone();
+                        }
+                        v.channel_id = w.video.channel_id.clone();
+                        if v.views.is_empty() {
+                            v.views = w.video.views.clone();
+                        }
+                        v.live |= w.video.live;
+                        if let Some(h) = self.lib.history.iter_mut().find(|h| h.video.id == id) {
+                            h.video = now.video.clone();
+                        }
+                        if let Some(p) = &self.player {
+                            p.set_desc_chapters(yt::description_chapters(&w.description));
+                        }
+                        now.liked = w.liked;
+                        // subscribed on YouTube: then here too
+                        if w.subscribed == Some(true) && !w.video.channel_id.is_empty() && !self.lib.subscribed(&w.video.channel_id) {
+                            self.lib.subs.push(ChannelItem { id: w.video.channel_id.clone(), name: w.video.channel.clone(), avatar: w.avatar.clone(), ..Default::default() });
+                            self.lib.subs.sort_by_key(|s| s.name.to_lowercase());
+                        }
+                        now.watch = Some(w);
+                        self.lib_dirty = true;
+                        // look up what plays next now, so it starts instantly
+                        if let Some((v, _)) = self.next_video() {
+                            crate::streams::prefetch(&v.id, Some(&self.settings.ytdl_format()));
+                        }
+                        if !self.settings.hide_comments {
+                            self.load_comments(false);
+                        }
+                    }
+                    Err(e) => now.watch_error = Some(e),
+                }
+            }
+            Msg::Related(id, r) => {
+                let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) else { return };
+                now.related_loading = false;
+                if let Some(w) = &mut now.watch {
+                    match r {
+                        Ok(p) => {
+                            w.related.items.extend(p.items);
+                            w.related.cont = p.cont;
+                        }
+                        Err(_) => w.related.cont = None,
+                    }
+                }
+            }
+            Msg::Votes(id, v) => {
+                if let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) {
+                    now.votes = v;
+                }
+            }
+            Msg::Segments(id, segs) => {
+                let acts = self.segment_actions(&segs);
+                if let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) {
+                    now.segments = segs;
+                    if let Some(p) = &self.player {
+                        if p.snapshot(|s| s.video_id == id) {
+                            p.set_segments(acts);
+                        }
+                    }
+                }
+            }
+            Msg::Comments(id, r, append) => {
+                let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) else { return };
+                now.comments_loading = false;
+                match r {
+                    Ok(c) => {
+                        if append {
+                            if let Some(old) = &mut now.comments {
+                                old.items.extend(c.items);
+                                old.cont = c.cont;
+                            }
+                        } else {
+                            let mut c = c;
+                            if let Some(old) = &now.comments {
+                                // keep the sort tokens and count from the first page
+                                if c.sort_top.is_none() {
+                                    c.sort_top = old.sort_top.clone();
+                                    c.sort_new = old.sort_new.clone();
+                                }
+                                if c.count.is_empty() {
+                                    c.count = old.count.clone();
+                                }
+                            }
+                            now.comments = Some(c);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(c) = &mut now.comments {
+                            c.cont = None;
+                        }
+                    }
+                }
+            }
+            Msg::Replies(id, i, r) => {
+                let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) else { return };
+                if let (Ok(c), Some(slot)) = (r, now.replies.get_mut(&i)) {
+                    *slot = c;
+                }
+            }
+            Msg::Channel(seq, r) => {
+                if let Some(Page::Channel(c)) = self.find_page(|p| matches!(p, Page::Channel(c) if c.seq == seq)) {
+                    c.loading = false;
+                    match r {
+                        Ok(d) => c.data = Some(d),
+                        Err(e) => c.error = Some(e),
+                    }
+                }
+            }
+            Msg::Playlist(seq, r) => {
+                if let Some(Page::Playlist(c)) = self.find_page(|p| matches!(p, Page::Playlist(c) if c.seq == seq)) {
+                    c.loading = false;
+                    match r {
+                        Ok(d) => c.data = Some(d),
+                        Err(e) => c.error = Some(e),
+                    }
+                }
+            }
+            Msg::Branding(id, b) => {
+                self.brand.insert(id, Some(b));
+                if self.brand.len() > 3000 {
+                    self.brand.retain(|_, v| v.is_some());
+                }
+            }
+            Msg::Suggest(q, s) => {
+                if q == self.search_text {
+                    self.suggestions = s;
+                }
+            }
+            Msg::OpenChannel(r) => match r {
+                Ok(id) => self.act(Act::Channel(id)),
+                Err(e) => self.toast(e),
+            },
+            Msg::Feed(e) => match e {
+                FeedEvent::Progress(d, t) => self.feed_progress = Some((d, t)),
+                FeedEvent::Done(v) => {
+                    self.feed_progress = None;
+                    if !v.is_empty() {
+                        self.feed.videos = v;
+                    }
+                    self.feed.updated = chrono::Utc::now().timestamp();
+                    store::save_feed(&self.feed);
+                }
+            },
+            Msg::Dl(e) => {
+                let id = match &e {
+                    DlEvent::Progress(i, _) | DlEvent::Converting(i) | DlEvent::Done(i, _) | DlEvent::Failed(i, _) => *i,
+                };
+                let Some(j) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
+                match e {
+                    DlEvent::Progress(_, p) => j.progress = p,
+                    DlEvent::Converting(_) => j.converting = true,
+                    DlEvent::Done(_, f) => {
+                        j.progress = 1.0;
+                        j.done = Some(f);
+                        let t = format!("Saved {}", j.title);
+                        self.toast(t);
+                    }
+                    DlEvent::Failed(_, err) => {
+                        j.error = Some(err.clone());
+                        self.toast(format!("Download failed: {err}"));
+                    }
+                }
+            }
+            Msg::Imported(r) => {
+                self.importing = false;
+                match r {
+                    Ok(list) if list.is_empty() => {}
+                    Ok(list) => {
+                        let mut added = 0;
+                        for (id, name) in list {
+                            if !self.lib.subscribed(&id) {
+                                self.lib.subs.push(ChannelItem { id, name, ..Default::default() });
+                                added += 1;
+                            }
+                        }
+                        self.lib.subs.sort_by_key(|s| s.name.to_lowercase());
+                        self.lib_dirty = true;
+                        self.toast(format!("Imported {added} channel{}", if added == 1 { "" } else { "s" }));
+                        self.feed.updated = 0;
+                        self.refresh_feed();
+                        self.fill_missing_avatars();
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+            Msg::Account(kind, more, r) => {
+                let f = &mut self.feeds[kind];
+                if more {
+                    f.more_loading = false;
+                } else {
+                    f.loading = false;
+                    f.loaded_at = Some(Instant::now());
+                }
+                match r {
+                    Ok(p) if more => {
+                        let ids: std::collections::HashSet<String> = f.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
+                        f.page.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
+                        f.page.cont = p.cont;
+                        if kind == FEED_SUBS {
+                            newest_first(&mut f.page.items);
+                        }
+                    }
+                    Ok(mut p) => {
+                        if kind == FEED_SUBS {
+                            newest_first(&mut p.items);
+                        }
+                        if kind == FEED_RECS || kind == FEED_SUBS {
+                            save_feed_cache(kind, &p);
+                        }
+                        f.page = p;
+                    }
+                    Err(_) if more => f.page.cont = None,
+                    Err(e) => f.error = Some(e),
+                }
+            }
+            Msg::SignedIn(r) => {
+                self.signing_in = false;
+                match r {
+                    Ok(()) => {
+                        self.signed_in = true;
+                        spawn(&self.tx, &self.wake, || Msg::Me(yt::me()));
+                        self.toast("Signed in: Home now shows your own recommendations");
+                        self.feeds = Default::default();
+                        self.home_tab = 0;
+                        self.load_account_feed(FEED_RECS, false);
+                        // your subscriptions, for the sidebar and the subscription feed
+                        spawn(&self.tx, &self.wake, || Msg::MyChannels(yt::my_channels()));
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+            Msg::Me(r) => match r {
+                Ok(me) => self.me = Some(me),
+                Err(_) if self.signed_in => self.toast("Your YouTube sign-in has expired. Sign in again in Settings."),
+                Err(_) => {}
+            },
+            Msg::MyChannels(r) => {
+                // your YouTube subscriptions join the ones kept here (none are removed)
+                if let Ok(list) = r {
+                    let mut added = 0;
+                    for c in list {
+                        match self.lib.subs.iter_mut().find(|s| s.id == c.id) {
+                            Some(s) => {
+                                if s.avatar.is_empty() {
+                                    s.avatar = c.avatar;
+                                }
+                            }
+                            None => {
+                                self.lib.subs.push(c);
+                                added += 1;
+                            }
+                        }
+                    }
+                    if added > 0 {
+                        self.lib.subs.sort_by_key(|s| s.name.to_lowercase());
+                        self.lib_dirty = true;
+                        self.feed.updated = 0;
+                        self.refresh_feed();
+                    }
+                }
+            }
+            Msg::AccountError(e) => self.toast(format!("YouTube didn't save that: {e}")),
+            Msg::Tracking(id, t) => {
+                if let Some(now) = self.now.as_mut().filter(|n| n.video.id == id) {
+                    now.tracking = t;
+                }
+            }
+            Msg::SubInfo(id, name, avatar) => {
+                if let Some(s) = self.lib.subs.iter_mut().find(|s| s.id == id) {
+                    if !avatar.is_empty() {
+                        s.avatar = avatar;
+                    }
+                    if s.name.is_empty() {
+                        s.name = name;
+                    }
+                    self.lib_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn find_page(&mut self, pred: impl Fn(&Page) -> bool) -> Option<&mut Page> {
+        if pred(&self.page) {
+            return Some(&mut self.page);
+        }
+        self.back.iter_mut().rev().find(|p| pred(p))
+    }
+
+    // ------------------------------------------------------------------ keyboard
+
+    fn keys(&mut self) {
+        let ctx = self.ctx.clone();
+        // a text box has the keys; an open menu needs Escape to close itself
+        if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx) {
+            return;
+        }
+        let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let shift = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, k));
+        let alt = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, k));
+        if alt(Key::ArrowLeft) || pressed(Key::Backspace) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            self.go_back();
+            return;
+        }
+        if alt(Key::ArrowRight) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) {
+            self.go_forward();
+            return;
+        }
+        if pressed(Key::Slash) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::L)) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::K)) {
+            self.search_focus = true;
+            return;
+        }
+        if self.fullscreen && pressed(Key::Escape) {
+            self.set_fullscreen(false);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Comma)) {
+            self.go(Page::Settings);
+        }
+        if self.now.is_none() || self.player.is_none() {
+            return;
+        }
+        let step = self.settings.seek_step;
+        let speed_step = self.settings.speed_step;
+        let speed = self.current_speed();
+        let p = self.player.as_ref().unwrap();
+        // YouTube's shortcuts
+        if pressed(Key::Space) || pressed(Key::K) {
+            p.toggle_pause();
+        }
+        if pressed(Key::J) {
+            p.seek_by(-10.0);
+        }
+        if pressed(Key::L) {
+            p.seek_by(10.0);
+        }
+        if pressed(Key::ArrowLeft) {
+            p.seek_by(-5.0);
+        }
+        if pressed(Key::ArrowRight) {
+            p.seek_by(5.0);
+        }
+        if pressed(Key::M) {
+            p.toggle_mute();
+        }
+        if pressed(Key::Home) {
+            p.seek_to(0.0);
+        }
+        if pressed(Key::Comma) {
+            p.command(json!(["frame-back-step"]));
+        }
+        if pressed(Key::Period) {
+            p.command(json!(["frame-step"]));
+        }
+        for (k, n) in [(Key::Num0, 0.0), (Key::Num1, 0.1), (Key::Num2, 0.2), (Key::Num3, 0.3), (Key::Num4, 0.4), (Key::Num5, 0.5), (Key::Num6, 0.6), (Key::Num7, 0.7), (Key::Num8, 0.8), (Key::Num9, 0.9)] {
+            if pressed(k) {
+                let d = p.snapshot(|s| s.duration);
+                p.seek_to(d * n);
+            }
+        }
+        if pressed(Key::C) {
+            let on = !p.snapshot(|s| s.subs_on);
+            p.set_captions(on);
+            p.osd(if on { "Captions on" } else { "Captions off" });
+            self.settings.captions = on;
+            self.settings_dirty = true;
+        }
+        // Video Speed Controller's shortcuts
+        if pressed(Key::Z) {
+            p.seek_by(-step);
+        }
+        if pressed(Key::X) {
+            p.seek_by(step);
+        }
+        let mut new_speed = None;
+        if pressed(Key::S) {
+            new_speed = Some(speed - speed_step);
+        }
+        if pressed(Key::D) {
+            new_speed = Some(speed + speed_step);
+        }
+        if shift(Key::Period) {
+            new_speed = Some(speed + 0.25);
+        }
+        if shift(Key::Comma) {
+            new_speed = Some(speed - 0.25);
+        }
+        if pressed(Key::R) {
+            if (speed - 1.0).abs() < 0.001 {
+                if let Some(prev) = self.speed_before_reset.take() {
+                    new_speed = Some(prev);
+                }
+            } else {
+                self.speed_before_reset = Some(speed);
+                new_speed = Some(1.0);
+            }
+        }
+        if pressed(Key::G) {
+            let pref = self.settings.preferred_speed;
+            new_speed = Some(if (speed - pref).abs() < 0.001 { 1.0 } else { pref });
+        }
+        let toggle_overlay = pressed(Key::V);
+        let up = pressed(Key::ArrowUp);
+        let down = pressed(Key::ArrowDown);
+        let f = pressed(Key::F);
+        let t = pressed(Key::T);
+        let i = pressed(Key::I);
+        let pop = pressed(Key::P);
+        let next = shift(Key::N);
+        if let Some(s) = new_speed {
+            self.set_speed(s);
+        }
+        if toggle_overlay {
+            self.settings.speed_overlay = !self.settings.speed_overlay;
+            self.settings_dirty = true;
+            let s = self.current_speed();
+            if let Some(p) = &self.player {
+                p.set("osd-msg1", json!(speed_label(self.settings.speed_overlay, s)));
+            }
+        }
+        if up {
+            self.change_volume(5.0);
+        }
+        if down {
+            self.change_volume(-5.0);
+        }
+        if f && matches!(self.page, Page::Watch) {
+            let on = !self.fullscreen;
+            self.set_fullscreen(on);
+        }
+        if pop && self.now.is_some() {
+            if self.popout.is_some() { self.pop_in() } else { self.pop_out() }
+        }
+        if t {
+            self.settings.theater = !self.settings.theater;
+            self.settings_dirty = true;
+        }
+        if i {
+            if matches!(self.page, Page::Watch) {
+                if !self.settings.miniplayer {
+                    self.settings.miniplayer = true;
+                }
+                self.go_back();
+            } else {
+                self.go(Page::Watch);
+            }
+        }
+        if next {
+            self.act(Act::PlayNext);
+        }
+    }
+
+    // ------------------------------------------------------------------ per-frame logic
+
+    fn tick(&mut self) {
+        self.popout_tick();
+        if let Some(p) = &mut self.player {
+            p.trim_memory();
+        }
+        // end of video: playlist / autoplay
+        let ended = self.player.as_ref().map(|p| p.snapshot(|s| (s.ended_count, s.loops, s.video_id.clone(), s.from_start, s.time)));
+        let mut catch_up = None;
+        if let (Some((count, loops, id, from_start, t)), Some(now)) = (ended, &mut self.now) {
+            if count > now.ended_seen && id == now.video.id && from_start {
+                // a live stream watched from the start caught up with when it was opened:
+                // continue with what was streamed since (or live, when that's little)
+                now.ended_seen = count;
+                catch_up = Some(t);
+            } else if count > now.ended_seen && id == now.video.id && !loops {
+                now.ended_seen = count;
+                let d = now.video.duration_secs();
+                self.lib.positions.insert(id, (d.max(1.0), d.max(1.0)));
+                self.lib_dirty = true;
+                let in_list = now.list.is_some();
+                if in_list || (self.settings.autoplay && !self.settings.hide_end_suggestions) {
+                    self.act(Act::PlayNext);
+                }
+            }
+        }
+        if let Some(t) = catch_up {
+            self.live_mode(true, t);
+        }
+        // remember the position every few seconds
+        let save = self.now.as_ref().map(|n| n.last_pos_save.elapsed() > Duration::from_secs(5)).unwrap_or(false);
+        if save {
+            self.save_position();
+            let t = self.player.as_ref().map(|p| p.snapshot(|s| if s.video_id.is_empty() { 0.0 } else { s.time })).unwrap_or(0.0);
+            let mut ping = false;
+            if let Some(n) = &mut self.now {
+                n.last_pos_save = Instant::now();
+                n.max_time = n.max_time.max(t);
+                ping = n.tracking.is_some() && n.last_track_ping.elapsed() > Duration::from_secs(40);
+            }
+            if ping {
+                self.report_watch_time();
+            }
+        }
+        // testing only: YT_TEST_NEXT=n presses "next" n times, 4 s into each video
+        if let Some(n) = std::env::var("YT_TEST_NEXT").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let t = self.player.as_ref().map(|p| p.snapshot(|s| s.time)).unwrap_or(0.0);
+            if self.played.len() <= n && t > 4.0 && self.now.as_ref().is_some_and(|n| n.watch.is_some()) {
+                self.act(Act::PlayNext);
+            }
+        }
+        // testing only: YT_TEST_POPOUT=1 pops the video out, YT_TEST_FROM_START=1 plays a live
+        // stream from its beginning, 4 s into the video; YT_TEST_POPIN=n brings it back n s in
+        {
+            use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+            static DONE: AtomicU8 = AtomicU8::new(0);
+            let t = self.player.as_ref().map(|p| p.snapshot(|s| s.time)).unwrap_or(0.0);
+            let done = DONE.load(Relaxed);
+            if t > 4.0 && done & 1 == 0 && std::env::var("YT_TEST_POPOUT").is_ok() {
+                DONE.fetch_or(1, Relaxed);
+                self.pop_out();
+            }
+            if t > 4.0 && done & 2 == 0 && std::env::var("YT_TEST_FROM_START").is_ok() {
+                DONE.fetch_or(2, Relaxed);
+                self.live_mode(true, 0.0);
+            }
+            // YT_TEST_REWIND=s seeks s seconds back from the live edge, 8 s into a live stream
+            let rw = std::env::var("YT_TEST_REWIND").ok().and_then(|v| v.parse::<f64>().ok());
+            if let (Some(rw), Some(p)) = (rw, self.player.as_ref()) {
+                if t > 8.0 && done & 8 == 0 && crate::streams::live_dvr(&p.snapshot(|s| s.video_id.clone())).is_some() {
+                    DONE.fetch_or(8, Relaxed);
+                    p.seek_by(-rw);
+                }
+            }
+            // YT_TEST_MINI=s goes back to the feed s seconds in (the video moves to the mini player)
+            let mini = std::env::var("YT_TEST_MINI").ok().and_then(|v| v.parse::<f64>().ok());
+            if done & 32 == 0 && mini.is_some_and(|m| t > m) && matches!(self.page, Page::Watch) {
+                DONE.fetch_or(32, Relaxed);
+                self.go_back();
+            }
+            // YT_TEST_CLOSE=s closes the video s seconds in (mpv should quit)
+            let close = std::env::var("YT_TEST_CLOSE").ok().and_then(|v| v.parse::<f64>().ok());
+            if done & 16 == 0 && close.is_some_and(|c| t > c) {
+                DONE.fetch_or(16, Relaxed);
+                self.close_video();
+            }
+            let back = std::env::var("YT_TEST_POPIN").ok().and_then(|v| v.parse::<f64>().ok());
+            if done & 1 != 0 && done & 4 == 0 && back.is_some_and(|b| t > b) {
+                DONE.fetch_or(4, Relaxed);
+                self.pop_in();
+            }
+        }
+        // the video window is made up front; mpv itself starts with the first video and quits
+        // when the video is closed, so browsing doesn't hold its memory
+        if !self.warmed && backend::HWND.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.warmed = true;
+            let hwnd = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if self.player.is_none() {
+                self.player = Some(Player::new(hwnd));
+            }
+        }
+        if self.signed_in && !self.settings.hide_home && self.feeds[FEED_RECS].loaded_at.is_none() && !self.feeds[FEED_RECS].loading && self.feeds[FEED_RECS].error.is_none() {
+            self.load_account_feed(FEED_RECS, false);
+        }
+        // search suggestions, a moment after typing stops
+        let q = self.search_text.trim().to_string();
+        if self.search_focus_active() && q != self.sugg_for && self.sugg_at.elapsed() > Duration::from_millis(180) {
+            self.sugg_for = q.clone();
+            if q.is_empty() || yt::parse_link(&q).is_some() {
+                self.suggestions.clear();
+            } else {
+                spawn(&self.tx, &self.wake, move || Msg::Suggest(q.clone(), yt::suggestions(&q)));
+            }
+        }
+        if self.last_save.elapsed() > Duration::from_secs(2) {
+            if self.settings_dirty {
+                store::save_settings(&self.settings);
+                self.settings_dirty = false;
+            }
+            if self.lib_dirty {
+                store::save_library(&self.lib);
+                self.lib_dirty = false;
+            }
+            self.last_save = Instant::now();
+        }
+        if self.settings_dirty || self.lib_dirty {
+            self.ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        // hourly feed refresh
+        if !self.lib.subs.is_empty() && chrono::Utc::now().timestamp() - self.feed.updated > 3600 {
+            self.refresh_feed();
+        }
+        // mouse movement (fullscreen controls auto-hide)
+        if let Some(p) = self.ctx.input(|i| i.pointer.latest_pos()) {
+            if p != self.last_mouse {
+                self.last_mouse = p;
+                self.mouse_moved = Instant::now();
+            }
+        }
+    }
+
+    pub fn search_focus_active(&self) -> bool {
+        self.ctx.memory(|m| m.has_focus(egui::Id::new("search-box")))
+    }
+
+    pub fn flush(&mut self) {
+        self.save_position();
+        if let Some(n) = &self.now {
+            if let Some(t) = n.tracking.clone() {
+                let upto = self.player.as_ref().map(|p| p.snapshot(|s| s.time)).unwrap_or(0.0).max(n.max_time);
+                t.watched(upto);
+            }
+        }
+        store::save_settings(&self.settings);
+        store::save_library(&self.lib);
+    }
+}
+
+impl backend::App for App {
+    fn logic(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle(m);
+        }
+        self.images.poll();
+        self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        self.tick();
+        self.keys();
+        self.ensure_loaded();
+        self.sync_media();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.flush();
+        self.player = None;
+    }
+}
+
+fn feed_cache_path(kind: usize) -> std::path::PathBuf {
+    crate::store::cache_dir().join(format!("account-feed-{kind}.json"))
+}
+
+fn load_feed_cache(kind: usize) -> Vec<Video> {
+    std::fs::read(feed_cache_path(kind)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_feed_cache(kind: usize, p: &yt::Page) {
+    let videos: Vec<&Video> = p.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v) } else { None }).collect();
+    if let Ok(b) = serde_json::to_vec(&videos) {
+        let _ = std::fs::write(feed_cache_path(kind), b);
+    }
+}
+
+impl App {
+    /// The pop-out window: its buttons, and what its bar shows.
+    fn popout_tick(&mut self) {
+        use crate::popout::Event;
+        for e in crate::popout::take_events() {
+            match e {
+                Event::Back => {
+                    self.pop_in();
+                    if !matches!(self.page, Page::Watch) {
+                        self.go(Page::Watch);
+                    }
+                    let main = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+                    unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+                        if IsIconic(main as _) != 0 {
+                            ShowWindow(main as _, SW_RESTORE);
+                        }
+                        SetForegroundWindow(main as _);
+                    }
+                }
+                Event::Close => self.close_video(),
+                Event::TogglePause => {
+                    if let Some(p) = &self.player {
+                        p.toggle_pause();
+                    }
+                }
+                Event::Moved(r) => {
+                    self.settings.popout_rect = Some(r);
+                    self.settings_dirty = true;
+                }
+            }
+        }
+        if self.popout.is_none() {
+            return;
+        }
+        let (Some(now), Some(p)) = (&self.now, &self.player) else {
+            self.pop_in();
+            return;
+        };
+        let (paused, t, d, live, from_start) = p.snapshot(|s| (s.paused, s.time, s.duration, s.live, s.from_start));
+        let status = if live && !from_start { "LIVE".to_string() } else { format!("{} / {}", crate::watch::clock(t), crate::watch::clock(d)) };
+        let title = self.title_of(&now.video.clone()).into_owned();
+        if let Some(po) = &self.popout {
+            po.set_info(crate::popout::Info { title, paused, status });
+        }
+    }
+}
+
+/// Orders a subscriptions feed the way its page says: live now first, then newest uploads,
+/// then upcoming premieres. YouTube may send it sorted by "relevance" instead. Uploads within
+/// the same "x days ago" keep YouTube's order.
+pub fn newest_first(items: &mut [Item]) {
+    items.sort_by_cached_key(|i| match i {
+        Item::Video(v) if v.live => (0, 0),
+        Item::Video(v) => {
+            let ts = if v.ts > 0 { v.ts } else { feed::approx_ts(&v.published) };
+            if ts > 0 { (1, -ts) } else { (2, 0) }
+        }
+        _ => (1, 0),
+    });
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn v(id: &str, published: &str, live: bool) -> Item {
+        Item::Video(Video { id: id.into(), published: published.into(), live, ..Default::default() })
+    }
+
+    #[test]
+    fn subscriptions_newest_first() {
+        let mut items = vec![
+            v("a", "16 hours ago", false),
+            v("b", "4 days ago", false),
+            v("c", "2 hours ago", false),
+            v("d", "Scheduled for 12/19/26, 8:00 AM", false),
+            v("e", "", true),
+            v("f", "Streamed 20 minutes ago", false),
+            v("g", "15 hours ago", false),
+            v("h", "1 week ago", false),
+        ];
+        newest_first(&mut items);
+        let ids: Vec<&str> = items.iter().map(|i| if let Item::Video(v) = i { v.id.as_str() } else { "" }).collect();
+        assert_eq!(ids, ["e", "f", "c", "g", "a", "b", "h", "d"]);
+    }
+}

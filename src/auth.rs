@@ -1,0 +1,172 @@
+//! Optional sign-in: your YouTube cookies, copied from a browser where you're signed in (via
+//! yt-dlp's cookie reader). With them, YouTube's API returns *your* home feed, your
+//! subscriptions and your "up next" picks, and what you watch here counts in your YouTube
+//! history (so recommendations keep improving). The cookies stay in
+//! %APPDATA%\youtube-rs\cookies.txt and are only ever sent to youtube.com.
+
+use sha1::{Digest, Sha1};
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::RwLock;
+
+pub const ORIGIN: &str = "https://www.youtube.com";
+
+#[derive(Clone, Debug, Default)]
+pub struct Account {
+    pub cookies: Vec<(String, String)>,
+    pub browser: String,
+}
+
+static ACCOUNT: RwLock<Option<Account>> = RwLock::new(None);
+
+fn file() -> std::path::PathBuf {
+    crate::store::data_dir().join("cookies.txt")
+}
+
+impl Account {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.cookies.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn valid(&self) -> bool {
+        self.get("SAPISID").or_else(|| self.get("__Secure-3PAPISID")).is_some()
+    }
+
+    /// The `Cookie` and `Authorization` headers for an API request.
+    pub fn headers(&self) -> (String, String) {
+        let cookie = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        let ts = chrono::Utc::now().timestamp();
+        let hash = |v: &str| {
+            let mut h = Sha1::new();
+            h.update(format!("{ts} {v} {ORIGIN}"));
+            let d = h.finalize();
+            format!("{ts}_{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        let mut auth = vec![];
+        for (cookie_name, label) in [("SAPISID", "SAPISIDHASH"), ("__Secure-1PAPISID", "SAPISID1PHASH"), ("__Secure-3PAPISID", "SAPISID3PHASH")] {
+            let v = self.get(cookie_name).or_else(|| if cookie_name == "SAPISID" { self.get("__Secure-3PAPISID") } else { None });
+            if let Some(v) = v {
+                auth.push(format!("{label} {}", hash(v)));
+            }
+        }
+        (cookie, auth.join(" "))
+    }
+}
+
+/// Reads a Netscape cookie file, keeping youtube.com's cookies.
+fn parse(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for line in text.lines() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 7 || !(f[0] == "youtube.com" || f[0].ends_with(".youtube.com")) {
+            continue;
+        }
+        let (k, v) = (f[5].to_string(), f[6].to_string());
+        if let Some(e) = out.iter_mut().find(|(n, _)| *n == k) {
+            e.1 = v;
+        } else {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+pub fn load() {
+    let Ok(text) = std::fs::read_to_string(file()) else { return };
+    let browser = text.lines().find_map(|l| l.strip_prefix("# browser: ")).unwrap_or("").to_string();
+    let a = Account { cookies: parse(&text), browser };
+    if a.valid() {
+        *ACCOUNT.write().unwrap() = Some(a);
+    }
+}
+
+pub fn current() -> Option<Account> {
+    ACCOUNT.read().unwrap().clone()
+}
+
+pub fn signed_in() -> bool {
+    ACCOUNT.read().unwrap().is_some()
+}
+
+pub fn browser() -> String {
+    ACCOUNT.read().unwrap().as_ref().map(|a| a.browser.clone()).unwrap_or_default()
+}
+
+/// A cookie file for yt-dlp (youtube.com's cookies only), when signed in. YouTube sometimes
+/// answers "Sign in to confirm you're not a bot" to every anonymous request from a connection;
+/// signed in, yt-dlp still gets the streams. A fresh copy per `user` (each yt-dlp run rewrites
+/// the file it's given, so runs at the same time each get their own).
+pub fn tool_cookie_file(user: &str) -> Option<std::path::PathBuf> {
+    let a = current()?;
+    let mut text = String::from("# Netscape HTTP Cookie File\n");
+    for (k, v) in &a.cookies {
+        text.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"));
+    }
+    let path = crate::store::cache_dir().join(format!("cookies-{user}.txt"));
+    std::fs::write(&path, text).ok()?;
+    Some(path)
+}
+
+pub fn sign_out() {
+    for e in std::fs::read_dir(crate::store::cache_dir()).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("cookies-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    *ACCOUNT.write().unwrap() = None;
+    let _ = std::fs::remove_file(file());
+}
+
+/// Copies the YouTube cookies of a browser where you're signed in.
+pub fn sign_in(browser: &str) -> Result<(), String> {
+    let exe = crate::tools::ytdlp().ok_or("yt-dlp isn't installed.")?;
+    let tmp = std::env::temp_dir().join(format!("youtube-rs-cookies-{}.txt", std::process::id()));
+    let mut cmd = Command::new(exe);
+    cmd.args(["--cookies-from-browser", browser, "--cookies"])
+        .arg(&tmp)
+        .args(["--skip-download", "--flat-playlist", "-I", "0", "--no-warnings", "https://www.youtube.com/feed/history"]);
+    let out = cmd.stdin(Stdio::null()).creation_flags(crate::tools::NO_WINDOW).output().map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    let cookies = parse(&text);
+    let a = Account { cookies, browser: browser.to_string() };
+    if !a.valid() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("DPAPI") || err.contains("decrypt") {
+            return Err(format!("Couldn't read {browser}'s cookies (Chromium browsers encrypt them now). Use Firefox, or close {browser} completely and retry."));
+        }
+        if let Some(l) = err.lines().rev().find(|l| l.contains("ERROR")) {
+            return Err(l.replace("ERROR: ", ""));
+        }
+        return Err(format!("You don't seem to be signed in to YouTube in {browser}."));
+    }
+    // keep only youtube.com's cookies
+    let mut save = format!("# Netscape HTTP Cookie File\n# browser: {browser}\n");
+    for (k, v) in &a.cookies {
+        save.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"));
+    }
+    let _ = std::fs::create_dir_all(crate::store::data_dir());
+    std::fs::write(file(), save).map_err(|e| e.to_string())?;
+    *ACCOUNT.write().unwrap() = Some(a);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cookie_file() {
+        let t = "# Netscape\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.google.com\tTRUE\t/\tTRUE\t0\tNID\tz\n";
+        let c = parse(t);
+        assert_eq!(c, vec![("SAPISID".into(), "abc".into()), ("SID".into(), "x".into())]);
+        let a = Account { cookies: c, browser: "firefox".into() };
+        let (cookie, auth) = a.headers();
+        assert_eq!(cookie, "SAPISID=abc; SID=x");
+        assert!(auth.starts_with("SAPISIDHASH "));
+    }
+}
