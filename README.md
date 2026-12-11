@@ -1,6 +1,29 @@
-# youtube-rs
+<div align="center">
+  <img src="docs/readme/icon.png" alt="youtube-rs app icon" width="96">
+  <h1>youtube-rs</h1>
+  <p><strong>YouTube, as a native Windows app, written in Rust.</strong></p>
+  <p>No Electron, no WebView, no browser engine: one small <code>youtube-rs.exe</code> with your own feed, subscriptions and history, and uBlock Origin, SponsorBlock, Return YouTube Dislike and DeArrow built in.</p>
 
-**YouTube, as a native Windows app, written in Rust.** Sign in and it's *your* YouTube: your home feed and recommendations, your subscriptions, your likes, Watch later and history, with the browser extensions you'd normally install built right in.
+  <p>
+    <a href="https://github.com/Daniel-Geron/youtube-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Daniel-Geron/youtube-rs?style=flat-square&color=e8173a" alt="Latest release"></a>
+    <a href="https://github.com/Daniel-Geron/youtube-rs/releases"><img src="https://img.shields.io/github/downloads/Daniel-Geron/youtube-rs/total?style=flat-square&color=e8173a" alt="Downloads"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Windows 10 and 11">
+    <img src="https://img.shields.io/badge/made%20with-Rust-333?style=flat-square&logo=rust" alt="Made with Rust">
+  </p>
+
+  <p>
+    <a href="https://github.com/Daniel-Geron/youtube-rs/releases/latest">Download</a> ·
+    <a href="#whats-built-in">Features</a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#keyboard">Keyboard</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="docs/readme/hero.jpg" alt="youtube-rs playing Sprite Fright in the dark theme with ambient mode, Big Buck Bunny in the light theme, and the pop-out player" width="100%">
+</p>
+
+Sign in and it's *your* YouTube: your home feed and recommendations, your subscriptions, your likes, Watch later and history, with the browser extensions you'd normally install built right in.
 
 Videos start in about half a second, and usually instantly: the video that plays next and the thumbnail under your mouse are made ready ahead of time.
 
@@ -45,6 +68,17 @@ The home page is then a private subscription feed, built from each channel's pub
 
 - **From a browser** where you're signed in to YouTube (Firefox, Chrome, Edge, Brave): yt-dlp reads that browser's YouTube cookies once to list your subscriptions. Close Chromium browsers first; they lock their cookie file while open.
 - **From a file**: Google Takeout's `subscriptions.csv`, or a NewPipe / FreeTube export.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/readme/features.jpg" alt="Ambient mode, the SponsorBlock settings, dislike counts and seek bar segments, the pop-out player, the subscription feed, and the uBlock and DeArrow settings" width="100%">
+</p>
+<p align="center">
+  <img src="docs/readme/light-dark.jpg" alt="The subscription feed in the light and dark themes" width="100%">
+</p>
+
+<sub>Videos shown: Sprite Fright and Big Buck Bunny, Blender open movies (CC BY).</sub>
 
 ## Keyboard
 
