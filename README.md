@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/hero.jpg" alt="youtube-rs playing Sprite Fright in the dark theme with ambient mode, Big Buck Bunny in the light theme, and the pop-out player" width="100%">
+  <img src="docs/readme/hero.jpg" alt="youtube-rs playing the Hollow Knight: Silksong trailer in the dark theme, an Ali Abdaal productivity video in the light theme, and Fireship's Rust in 100 Seconds in the pop-out player" width="100%">
 </p>
 
 Sign in and it's *your* YouTube: your home feed and recommendations, your subscriptions, your likes, Watch later and history, with the browser extensions you'd normally install built right in.
@@ -78,7 +78,7 @@ The home page is then a private subscription feed, built from each channel's pub
   <img src="docs/readme/light-dark.jpg" alt="The subscription feed in the light and dark themes" width="100%">
 </p>
 
-<sub>Videos shown: Sprite Fright and Big Buck Bunny, Blender open movies (CC BY).</sub>
+<sub>Videos shown belong to their creators: Team Cherry, Ali Abdaal, Fireship and Linus Tech Tips, plus a feed of Digital Foundry, Fireship, Linus Tech Tips and Marques Brownlee.</sub>
 
 ## Keyboard
 
