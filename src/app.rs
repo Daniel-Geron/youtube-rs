@@ -182,6 +182,7 @@ pub enum Act {
     MoreComments,
     Replies(usize),
     PlayNext,
+    PlayPrevious,
     /// the video into its own always-on-top window, and back
     PopOut,
     PopIn,
@@ -257,6 +258,20 @@ pub struct App {
     pub settings_section: usize,
     pub video_rect: Option<egui::Rect>,
     pub video_holes: Vec<egui::Rect>,
+    /// full screen: the bars, to be drawn by mpv over the video (see-through), and where the
+    /// video window starts (pixels); `overlay_video` while they are
+    pub overlay_rects: Vec<egui::Rect>,
+    pub overlay_origin: [i32; 2],
+    pub overlay_video: bool,
+    /// the controls sit in the ambient glow: see-through, so it shows
+    pub controls_in_glow: bool,
+    /// ambient mode: the glow shown (fading from `glow_from` to `glow_to`, keyed by what it's
+    /// from, since `glow_since`)
+    pub glow_key: String,
+    pub glow_from: Option<std::sync::Arc<crate::images::Glow>>,
+    pub glow_to: Option<std::sync::Arc<crate::images::Glow>>,
+    pub glow_shown: Option<std::sync::Arc<crate::images::Glow>>,
+    pub glow_since: f64,
     pub signed_in: bool,
     pub signing_in: bool,
     /// signed in: your name and picture
@@ -270,6 +285,11 @@ pub struct App {
     pub popout: Option<crate::popout::Popout>,
     /// videos played this session, most recent last (so "next" never bounces back)
     pub played: Vec<String>,
+    /// Previous / Next (media keys): what played before this one, and what you went back from
+    pub prev_videos: Vec<(Video, Option<String>)>,
+    pub next_videos: Vec<(Video, Option<String>)>,
+    /// the playlist being played, kept while the next video's page loads
+    pub playlist: Option<yt::WatchPlaylist>,
     pub prefetched: std::collections::HashSet<String>,
     /// the thumbnail under the mouse, since when
     pub hovering: Option<(String, Instant)>,
@@ -302,7 +322,8 @@ impl App {
         let pool = Pool::new(6);
         crate::images::prune_cache();
         let settings = store::load_settings();
-        let lib = store::load_library();
+        let mut lib = store::load_library();
+        lib.history.retain(|h| yt::is_video_id(&h.video.id));
         let feed = store::load_feed();
         let mut app = App {
             ctx: ctx.clone(),
@@ -349,6 +370,15 @@ impl App {
             settings_section: 0,
             video_rect: None,
             video_holes: vec![],
+            overlay_rects: vec![],
+            overlay_origin: [0, 0],
+            overlay_video: false,
+            controls_in_glow: false,
+            glow_key: String::new(),
+            glow_from: None,
+            glow_to: None,
+            glow_shown: None,
+            glow_since: 0.0,
             signed_in: false,
             signing_in: false,
             me: None,
@@ -357,6 +387,9 @@ impl App {
             history_local: false,
             popout: None,
             played: vec![],
+            prev_videos: vec![],
+            next_videos: vec![],
+            playlist: None,
             prefetched: Default::default(),
             hovering: None,
             warmed: false,
@@ -706,6 +739,49 @@ impl App {
         media.sync(Some((&now.video.id, title, channel)), playing, pos, len);
     }
 
+    /// Like a music player: back to the start, or from near it, the video before (the one
+    /// before in the playlist, else the one you watched before).
+    fn play_previous(&mut self) {
+        let Some(now) = &self.now else { return };
+        let t = self.player.as_ref().map_or(0.0, |p| p.snapshot(|s| s.time));
+        let in_list = self.playlist.as_ref().filter(|p| now.list.as_ref() == Some(&p.id)).and_then(|pl| {
+            let i = pl.videos.iter().position(|v| v.id == now.video.id)?;
+            Some((i.checked_sub(1).map(|j| pl.videos[j].clone()), pl.id.clone()))
+        });
+        let prev = match in_list {
+            Some((v, list)) => v.map(|v| (v, Some(list))),
+            None => self.prev_videos.last().cloned(),
+        };
+        match prev.filter(|_| t < 5.0) {
+            Some((v, list)) => {
+                if self.prev_videos.last().is_some_and(|(b, _)| b.id == v.id) {
+                    self.prev_videos.pop();
+                }
+                self.step_to(v, list, false);
+            }
+            None => {
+                if let Some(p) = &self.player {
+                    p.seek_to(0.0);
+                }
+            }
+        }
+    }
+
+    /// Plays `v` as a step back (`forward` false) or forward through what you watched,
+    /// keeping the other direction's history.
+    fn step_to(&mut self, v: Video, list: Option<String>, forward: bool) {
+        let Some(cur) = self.now.as_ref().map(|n| (n.video.clone(), n.list.clone())) else { return };
+        let (mut back, mut fwd) = (std::mem::take(&mut self.prev_videos), std::mem::take(&mut self.next_videos));
+        self.play(v, Some(0.0), list);
+        if forward {
+            back.push(cur);
+        } else {
+            fwd.push(cur);
+        }
+        self.prev_videos = back;
+        self.next_videos = fwd;
+    }
+
     /// A media key, headset button or Windows' media flyout.
     fn media_press(&mut self, press: crate::media::Press) {
         use crate::media::Press;
@@ -714,20 +790,7 @@ impl App {
         }
         match press {
             Press::Next => self.act(Act::PlayNext),
-            Press::Previous => {
-                let t = self.player.as_ref().map_or(0.0, |p| p.snapshot(|s| s.time));
-                // like a music player: back to the start, or from near it, the video before
-                let before = self.played.iter().rev().nth(1).cloned();
-                let prev = before.filter(|_| t < 5.0).and_then(|id| self.lib.history.iter().find(|h| h.video.id == id).map(|h| h.video.clone()));
-                match prev {
-                    Some(v) => self.play(v, Some(0.0), None),
-                    None => {
-                        if let Some(p) = &self.player {
-                            p.seek_to(0.0);
-                        }
-                    }
-                }
-            }
+            Press::Previous => self.play_previous(),
             _ => {
                 let Some(p) = &self.player else { return };
                 match press {
@@ -936,6 +999,16 @@ impl App {
     }
 
     pub fn play(&mut self, video: Video, start: Option<f64>, list: Option<String>) {
+        if !yt::is_video_id(&video.id) {
+            return;
+        }
+        if let Some(n) = self.now.as_ref().filter(|n| n.video.id != video.id) {
+            self.prev_videos.push((n.video.clone(), n.list.clone()));
+            if self.prev_videos.len() > 100 {
+                self.prev_videos.remove(0);
+            }
+        }
+        self.next_videos.clear();
         self.save_position();
         self.report_watch_time();
         let id = video.id.clone();
@@ -958,7 +1031,10 @@ impl App {
             }
         });
         let same_list = self.now.as_ref().and_then(|n| n.list.clone());
-        let list = list.or(same_list.filter(|_| self.now.as_ref().and_then(|n| n.watch.as_ref()).and_then(|w| w.playlist.as_ref()).map(|p| p.videos.iter().any(|v| v.id == id)).unwrap_or(false)));
+        let list = list.or(same_list.filter(|_| self.playlist.as_ref().is_some_and(|p| p.videos.iter().any(|v| v.id == id))));
+        if self.playlist.as_ref().map(|p| Some(&p.id)) != Some(list.as_ref()) {
+            self.playlist = None;
+        }
         self.now = Some(Now {
             video: video.clone(),
             watch: None,
@@ -1059,11 +1135,15 @@ impl App {
     /// played recently, so "next" can't bounce between two videos.
     pub fn next_video(&self) -> Option<(Video, Option<String>)> {
         let now = self.now.as_ref()?;
-        let w = now.watch.as_ref()?;
-        if let Some(pl) = &w.playlist {
-            let i = pl.videos.iter().position(|v| v.id == now.video.id)?;
-            return pl.videos.get(i + 1).map(|v| (v.clone(), Some(pl.id.clone())));
+        if let Some((v, list)) = self.next_videos.last() {
+            return Some((v.clone(), list.clone()));
         }
+        if let Some(pl) = self.playlist.as_ref().filter(|p| now.list.as_ref() == Some(&p.id)) {
+            if let Some(i) = pl.videos.iter().position(|v| v.id == now.video.id) {
+                return pl.videos.get(i + 1).map(|v| (v.clone(), Some(pl.id.clone())));
+            }
+        }
+        let w = now.watch.as_ref()?;
         let recent = |id: &str| id == now.video.id || self.played.iter().any(|p| p == id) || self.lib.history.iter().take(50).any(|h| h.video.id == id);
         let ok = |v: &Video| !v.live && !v.short && !recent(&v.id) && !self.lib.watched(&v.id) && self.show_video(v, false);
         let related = || w.related.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v) } else { None });
@@ -1260,7 +1340,12 @@ impl App {
                 self.toast("Link copied");
             }
             Act::Browser(url) => {
-                let _ = open::that(url);
+                // descriptions and comments are anyone's text: only open web pages (not files,
+                // or other programs' link types such as ms-msdt: or search-ms:)
+                let web = (url.starts_with("https://") || url.starts_with("http://")) && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"');
+                if web {
+                    let _ = open::that(url);
+                }
             }
             Act::Seek(t) => {
                 if let Some(p) = &self.player {
@@ -1272,10 +1357,13 @@ impl App {
             Act::MoreComments => self.more_comments(),
             Act::Replies(i) => self.load_replies(i),
             Act::PlayNext => {
-                if let Some((v, list)) = self.next_video() {
+                if let Some((v, list)) = self.next_videos.pop() {
+                    self.step_to(v, list, true);
+                } else if let Some((v, list)) = self.next_video() {
                     self.play(v, None, list);
                 }
             }
+            Act::PlayPrevious => self.play_previous(),
             Act::ImportFile => {
                 let tx = self.tx.clone();
                 let wake = self.wake.clone();
@@ -1443,6 +1531,9 @@ impl App {
                         if w.subscribed == Some(true) && !w.video.channel_id.is_empty() && !self.lib.subscribed(&w.video.channel_id) {
                             self.lib.subs.push(ChannelItem { id: w.video.channel_id.clone(), name: w.video.channel.clone(), avatar: w.avatar.clone(), ..Default::default() });
                             self.lib.subs.sort_by_key(|s| s.name.to_lowercase());
+                        }
+                        if let Some(pl) = w.playlist.clone().filter(|p| !p.videos.is_empty()) {
+                            self.playlist = Some(pl);
                         }
                         now.watch = Some(w);
                         self.lib_dirty = true;
@@ -1830,6 +1921,8 @@ impl App {
         let f = pressed(Key::F);
         let t = pressed(Key::T);
         let i = pressed(Key::I);
+        // Shift+P first: the plain-key check would take it too (it ignores Shift)
+        let prev = shift(Key::P);
         let pop = pressed(Key::P);
         let next = shift(Key::N);
         if let Some(s) = new_speed {
@@ -1869,6 +1962,9 @@ impl App {
             } else {
                 self.go(Page::Watch);
             }
+        }
+        if prev {
+            self.act(Act::PlayPrevious);
         }
         if next {
             self.act(Act::PlayNext);
@@ -2054,6 +2150,17 @@ impl backend::App for App {
     fn on_exit(&mut self) {
         self.flush();
         self.player = None;
+    }
+
+    fn overlays(&mut self) -> Vec<egui::Rect> {
+        std::mem::take(&mut self.overlay_rects)
+    }
+
+    fn overlay_pixels(&mut self, parts: Vec<([i32; 4], Vec<u8>)>) {
+        let [ox, oy] = self.overlay_origin;
+        if let Some(pl) = &mut self.player {
+            pl.set_overlays(parts.into_iter().map(|([x, y, w, h], px)| ([x - ox, y - oy, w, h], px)).collect());
+        }
     }
 }
 

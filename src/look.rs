@@ -9,18 +9,25 @@ fn vertex(pos: Pos2, c: [f32; 3], a: f32) -> Vertex {
     Vertex { pos, uv: egui::epaint::WHITE_UV, color: Color32::from_rgba_unmultiplied(c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8) }
 }
 
-fn grid(painter: &Painter, area: Rect, nx: usize, ny: usize, hole: Rect, mut at: impl FnMut(Pos2) -> ([f32; 3], f32)) {
+fn grid(painter: &Painter, area: Rect, nx: usize, ny: usize, hole: Rect, at: impl FnMut(Pos2) -> ([f32; 3], f32)) {
+    let xs: Vec<f32> = (0..=nx).map(|i| area.left() + area.width() * i as f32 / nx as f32).collect();
+    let ys: Vec<f32> = (0..=ny).map(|j| area.top() + area.height() * j as f32 / ny as f32).collect();
+    grid_at(painter, &xs, &ys, hole, at);
+}
+
+/// A mesh over the grid lines `xs` × `ys`, colored per vertex; cells inside `hole` are skipped.
+fn grid_at(painter: &Painter, xs: &[f32], ys: &[f32], hole: Rect, mut at: impl FnMut(Pos2) -> ([f32; 3], f32)) {
     let mut mesh = Mesh::default();
-    for j in 0..=ny {
-        for i in 0..=nx {
-            let p = pos2(area.left() + area.width() * i as f32 / nx as f32, area.top() + area.height() * j as f32 / ny as f32);
+    for y in ys {
+        for x in xs {
+            let p = pos2(*x, *y);
             let (c, a) = at(p);
             mesh.vertices.push(vertex(p, c, a));
         }
     }
-    let row = (nx + 1) as u32;
-    for j in 0..ny as u32 {
-        for i in 0..nx as u32 {
+    let row = xs.len() as u32;
+    for j in 0..ys.len().saturating_sub(1) as u32 {
+        for i in 0..row.saturating_sub(1) {
             let k = j * row + i;
             // cells the opaque player covers would be painted over anyway
             let (p0, p1) = (mesh.vertices[k as usize].pos, mesh.vertices[(k + row + 1) as usize].pos);
@@ -31,6 +38,11 @@ fn grid(painter: &Painter, area: Rect, nx: usize, ny: usize, hole: Rect, mut at:
         }
     }
     painter.add(mesh);
+}
+
+/// `n` steps from `a` to `b`, without `b` (the next run starts there).
+fn steps(a: f32, b: f32, n: usize) -> impl Iterator<Item = f32> {
+    (0..n).map(move |i| a + (b - a) * i as f32 / n as f32)
 }
 
 /// A tint washing down from the top-left of the window: the playing video's color, or the
@@ -49,21 +61,38 @@ pub fn backdrop(painter: &Painter, r: Rect, tint: Color32, dark: bool) {
 }
 
 /// The video's colors spilling out around the player, fading with distance, as YouTube's
-/// ambient mode does. Drawn before the player (which covers the middle).
-pub fn ambient(painter: &Painter, video: Rect, bounds: Rect, glow: &Glow, strength: f32) {
-    let reach = (video.width() * 0.14).clamp(60.0, 140.0);
-    let area = video.expand(reach).intersect(bounds);
+/// ambient mode does. `glow_rect` is the player with its controls (the glow surrounds both
+/// and shows under the controls too); `hole` the video itself, which is painted over it.
+pub fn ambient(painter: &Painter, glow_rect: Rect, hole: Rect, bounds: Rect, glow: &Glow, strength: f32, dark: bool) {
+    let reach = (glow_rect.width() * 0.2).clamp(90.0, 240.0);
+    let area = glow_rect.expand(reach).intersect(bounds);
     if area.width() <= 0.0 || area.height() <= 0.0 {
         return;
     }
-    grid(painter, area, 28, 18, video, |p| {
-        let u = (p.x - video.left()) / video.width();
-        let v = (p.y - video.top()) / video.height();
-        let c = glow.sample(u, v);
-        let dx = (video.left() - p.x).max(p.x - video.right()).max(0.0);
-        let dy = (video.top() - p.y).max(p.y - video.bottom()).max(0.0);
-        let d = (dx * dx + dy * dy).sqrt() / reach;
-        let a = strength * (1.0 - d.min(1.0)).powi(2);
+    // grid lines on the player's edges, and fine steps through the fade, so it's smooth
+    let w = glow_rect;
+    let mut xs: Vec<f32> = steps(area.left(), w.left(), 16).chain(steps(w.left(), w.right(), 48)).chain(steps(w.right(), area.right(), 16)).collect();
+    xs.push(area.right());
+    let mut ys: Vec<f32> = steps(area.top(), w.top(), 16).chain(steps(w.top(), hole.bottom(), 28)).chain(steps(hole.bottom(), w.bottom(), 2)).chain(steps(w.bottom(), area.bottom(), 16)).collect();
+    ys.push(area.bottom());
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    grid_at(painter, &xs, &ys, hole, |p| {
+        let u = (p.x - hole.left()) / hole.width();
+        let v = (p.y - hole.top()) / hole.height();
+        let c = vivid(glow.sample(u, v), dark);
+        let dx = (w.left() - p.x).max(p.x - w.right()).max(0.0);
+        let dy = (w.top() - p.y).max(p.y - w.bottom()).max(0.0);
+        let d = ((dx * dx + dy * dy).sqrt() / reach).min(1.0);
+        // strongest at the player, easing out to nothing at the far edge
+        let t = 1.0 - d;
+        let a = strength * t * t;
         (c, a)
     });
+}
+
+/// A little more color, so light videos glow in their colors rather than a grey haze.
+fn vivid(c: [f32; 3], _dark: bool) -> [f32; 3] {
+    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    c.map(|v| (l + (v - l) * 1.25).clamp(0.0, 255.0))
 }

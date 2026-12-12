@@ -54,6 +54,7 @@ pub fn player() -> Result<Player, String> {
 /// Gets the player ready ahead of time (at start-up), so the first video doesn't wait for it.
 pub fn warm_up() {
     if crate::auth::signed_in() && crate::tools::node().is_some() {
+        // (also finds out, off the UI thread, whether node can be locked down)
         std::thread::spawn(|| {
             let _ = player();
         });
@@ -96,6 +97,42 @@ fn node() -> Result<&'static std::path::Path, String> {
     crate::tools::node().ok_or_else(|| "node isn't installed".to_string())
 }
 
+/// node's permission switch (`--permission` since node 22.13 / 23.5, `--experimental-permission`
+/// in 20 and early 22). Without one, node is too old to run YouTube's script safely, and the
+/// slower yt-dlp way is used instead.
+fn sandbox_flag() -> Result<&'static str, String> {
+    static FLAG: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    let node = node()?;
+    FLAG.get_or_init(|| {
+        ["--permission", "--experimental-permission"].into_iter().find(|f| {
+            Command::new(node)
+                .args([f, "-e", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(crate::tools::NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    })
+    .ok_or_else(|| "node is too old (needs 20 or newer)".to_string())
+}
+
+/// node, allowed to read `read` and write `write` and nothing else.
+fn sandboxed(read: &std::path::Path, write: Option<&std::path::Path>) -> Result<Command, String> {
+    let mut cmd = Command::new(node()?);
+    cmd.arg(sandbox_flag()?);
+    let mut allow = std::ffi::OsString::from("--allow-fs-read=");
+    allow.push(read);
+    cmd.arg(allow);
+    if let Some(w) = write {
+        let mut allow = std::ffi::OsString::from("--allow-fs-write=");
+        allow.push(w);
+        cmd.arg(allow);
+    }
+    Ok(cmd)
+}
+
 /// Cuts a player version's challenge functions out of its script (once; kept on disk).
 fn prepare(id: &str) -> Result<Player, String> {
     let dir = crate::store::cache_dir();
@@ -113,7 +150,7 @@ fn prepare(id: &str) -> Result<Player, String> {
     );
     std::fs::write(&runner, code).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("jsc-{id}.tmp"));
-    let mut child = Command::new(node()?)
+    let mut child = sandboxed(&runner, Some(&tmp))?
         .arg(&runner)
         .arg(&tmp)
         .stdin(Stdio::piped())
@@ -147,7 +184,7 @@ fn prepare(id: &str) -> Result<Player, String> {
 pub fn solve_n(p: &Player, n: &str) -> Result<String, String> {
     // the cut-down script fills in `_result.n` and `_result.sig`
     const RUN: &str = "const fs=require('fs');const r={n:null,sig:null};Function('_result',fs.readFileSync(process.argv[1],'utf8'))(r);process.stdout.write(String(r.n(process.argv[2])));";
-    let out = Command::new(node()?)
+    let out = sandboxed(&p.script, None)?
         .args(["-e", RUN])
         .arg(&p.script)
         .arg(n)

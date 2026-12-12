@@ -16,6 +16,13 @@ pub trait App {
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_exit(&mut self) {}
+    /// Parts of this frame (points) wanted back as see-through pixels, to show over the video.
+    fn overlays(&mut self) -> Vec<egui::Rect> {
+        vec![]
+    }
+    /// Those parts: where (pixels in the window: x, y, w, h) and premultiplied BGRA. Called
+    /// after every painted frame, with nothing when no part was wanted.
+    fn overlay_pixels(&mut self, _parts: Vec<([i32; 4], Vec<u8>)>) {}
 }
 
 enum UserEvent {
@@ -218,6 +225,12 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
                     let _ = buf.present();
                 }
             }
+            let parts = app
+                .overlays()
+                .into_iter()
+                .filter_map(|r| see_through(&self.textures, &prims, full.pixels_per_point, r, size.width, size.height))
+                .collect();
+            app.overlay_pixels(parts);
         }
 
         if std::env::var_os("YT_TRACE").is_some() {
@@ -374,4 +387,32 @@ fn test_placement(builder: ViewportBuilder) -> ViewportBuilder {
         (Some(w), Some(h)) => builder.with_inner_size([w, h]),
         _ => builder,
     }
+}
+
+/// Draws part `r` (points) of the frame on black and on white: where they differ, it's
+/// see-through. Gives the part as premultiplied BGRA, the way mpv's overlays want it.
+fn see_through(textures: &Textures, prims: &[egui::ClippedPrimitive], ppp: f32, r: egui::Rect, win_w: u32, win_h: u32) -> Option<([i32; 4], Vec<u8>)> {
+    let x0 = (r.left() * ppp).round().clamp(0.0, win_w as f32) as usize;
+    let y0 = (r.top() * ppp).round().clamp(0.0, win_h as f32) as usize;
+    let x1 = (r.right() * ppp).round().clamp(0.0, win_w as f32) as usize;
+    let y1 = (r.bottom() * ppp).round().clamp(0.0, win_h as f32) as usize;
+    let (w, h) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let origin = [x0 as f32, y0 as f32];
+    let mut black = vec![0u32; w * h];
+    let mut white = vec![0x00ff_ffffu32; w * h];
+    raster::paint_region(&mut Target { buf: &mut black, w, h }, textures, prims, ppp, origin);
+    raster::paint_region(&mut Target { buf: &mut white, w, h }, textures, prims, ppp, origin);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for (b, wh) in black.iter().zip(&white) {
+        let ch = |v: u32, s: u32| (v >> s) & 0xff;
+        // how much of the white shows through, averaged over the channels
+        let through = (0..3).map(|i| ch(*wh, i * 8).saturating_sub(ch(*b, i * 8))).sum::<u32>() / 3;
+        let a = 255 - through.min(255);
+        // drawn on black, the color already is premultiplied
+        out.extend_from_slice(&[ch(*b, 0).min(a) as u8, ch(*b, 8).min(a) as u8, ch(*b, 16).min(a) as u8, a as u8]);
+    }
+    Some(([x0 as i32, y0 as i32, w as i32, h as i32], out))
 }

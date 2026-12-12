@@ -364,9 +364,15 @@ pub fn parse_clock(s: &str) -> Option<f64> {
 
 // ------------------------------------------------------------------ item parsing
 
+/// A real video id: 11 of A-Z a-z 0-9 - _ (promotions use other ids, such as Premium
+/// offers that look like videos in the feeds).
+pub fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn video_renderer(r: &Value) -> Option<Video> {
     let id = s(r, "videoId");
-    if id.is_empty() {
+    if !is_video_id(&id) {
         return None;
     }
     let byline = r.get("ownerText").or_else(|| r.get("longBylineText")).or_else(|| r.get("shortBylineText"));
@@ -422,7 +428,7 @@ fn lockup(r: &Value) -> Option<Item> {
     }
     let badge = badges.iter().map(|b| s(b, "text")).find(|t| !t.is_empty()).unwrap_or_default();
     match kind.as_str() {
-        "LOCKUP_CONTENT_TYPE_VIDEO" => {
+        "LOCKUP_CONTENT_TYPE_VIDEO" if is_video_id(&id) => {
             let mut v = Video { id, title, channel_id: channel_id_in(meta), feedback: feedback_tokens(meta), ..Default::default() };
             if let Some(img) = r.get("contentImage") {
                 v.progress = find(img, "thumbnailOverlayProgressBarViewModel").and_then(|o| o.get("startPercent")).and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
@@ -907,7 +913,22 @@ pub fn tracking(id: &str) -> Option<Tracking> {
     Some(Tracking { playback: g("videostatsPlaybackUrl")?, watchtime: g("videostatsWatchtimeUrl")?, cpn })
 }
 
+/// True for https URLs on youtube.com (or a subdomain): the only place cookies may go.
+pub fn is_youtube_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // no user info or port tricks ("youtube.com@evil.example", "evil.example\\.youtube.com")
+    if host.contains(['@', '\\', ':']) {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
 fn ping(url: &str) {
+    if !is_youtube_url(url) {
+        return;
+    }
     let Some(a) = crate::auth::current() else { return };
     let (cookie, auth) = a.headers();
     let _ = agent().get(url).header("Cookie", cookie).header("Authorization", auth).header("X-Origin", crate::auth::ORIGIN).call();
@@ -1122,7 +1143,7 @@ pub enum Link {
 
 pub fn parse_link(input: &str) -> Option<Link> {
     let s = input.trim();
-    let is_id = |x: &str| x.len() == 11 && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let is_id = is_video_id;
     let lower = s.to_lowercase();
     if !(lower.contains("youtube.com") || lower.contains("youtu.be")) {
         return None;
@@ -1150,6 +1171,26 @@ pub fn parse_link(input: &str) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_only_for_youtube() {
+        assert!(is_youtube_url("https://s.youtube.com/api/stats/playback?a=1"));
+        assert!(is_youtube_url("https://www.youtube.com"));
+        assert!(!is_youtube_url("http://s.youtube.com/api"));
+        assert!(!is_youtube_url("https://youtube.com.evil.example/x"));
+        assert!(!is_youtube_url("https://evilyoutube.com/x"));
+        assert!(!is_youtube_url("https://www.youtube.com@evil.example/x"));
+        assert!(!is_youtube_url("https://www.youtube.com:443@evil.example/x"));
+        assert!(!is_youtube_url("https://evil.example\\.youtube.com/x"));
+    }
+
+    #[test]
+    fn video_ids() {
+        assert!(is_video_id("aqz-KE-bpKQ"));
+        assert!(!is_video_id("sb-acq-c-projectemu-wn-NNDa"));
+        assert!(!is_video_id("--exec=calc"));
+        assert!(!is_video_id("abc def ghi"));
+    }
 
     #[test]
     fn description_links_are_full() {

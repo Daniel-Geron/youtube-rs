@@ -17,7 +17,10 @@ const SIDE_W: f32 = 228.0;
 impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, self.pal.bg);
+        // (full screen video: it fills the window itself, and its bars must stay see-through)
+        if !(self.fullscreen && matches!(self.page, Page::Watch)) {
+            ui.painter().rect_filled(full, 0.0, self.pal.bg);
+        }
         if !self.fullscreen {
             let tint = self.page_tint();
             crate::look::backdrop(ui.painter(), Rect::from_min_size(full.min, vec2(full.width(), full.height() * 0.6)), tint, self.pal.dark);

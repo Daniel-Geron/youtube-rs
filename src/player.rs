@@ -98,6 +98,9 @@ pub struct Player {
     bezel_gen: Arc<std::sync::atomic::AtomicU64>,
     /// seconds seeked by quick repeats, and when last: "20 seconds" after two presses
     seek_sum: std::cell::Cell<(f64, Option<Instant>)>,
+    /// the pictures shown over the video (full screen's bars): per overlay, what's shown
+    /// (a hash of place + pixels) and how many times its file was written
+    overlays: [(Option<u64>, u32); 2],
 }
 
 unsafe impl Send for Player {}
@@ -154,7 +157,9 @@ fn kill_with_us(child: &Child) {
 }
 
 fn open_pipe(name: &str) -> Option<std::fs::File> {
-    for _ in 0..100 {
+    // up to 15 s: mpv is ~125 MB, and its first start after an update or reboot can wait
+    // that long on the disk and the virus scanner
+    for _ in 0..375 {
         if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(name) {
             return Some(f);
         }
@@ -186,6 +191,7 @@ impl Player {
             trimmed: (0, None),
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
+            overlays: [(None, 0); 2],
         }
     }
 
@@ -320,7 +326,42 @@ impl Player {
             reader(events, state, tx, wake);
         });
         self.started = true;
+        self.overlays = [(None, 0); 2];
         Ok(())
+    }
+
+    /// Shows pictures over the video (premultiplied BGRA, placed in pixels of the video
+    /// window): mpv draws them, so they can be see-through, which our window can't be over
+    /// mpv's. Ones no longer given are taken away.
+    pub fn set_overlays(&mut self, parts: Vec<([i32; 4], Vec<u8>)>) {
+        if !self.started {
+            return;
+        }
+        for (i, slot) in self.overlays.iter_mut().enumerate() {
+            let id = i + 1;
+            let Some(([x, y, w, h], px)) = parts.get(i) else {
+                if slot.0.take().is_some() {
+                    let _ = self.cmd.send(json!(["overlay-remove", id]));
+                }
+                continue;
+            };
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (x, y, w, h, px).hash(&mut hasher);
+            let hash = hasher.finish();
+            if slot.0 == Some(hash) {
+                continue;
+            }
+            // mpv reads the file when it gets to the command: several files in turn, so one
+            // isn't rewritten while mpv may still be reading it
+            slot.1 = slot.1.wrapping_add(1);
+            let path = crate::store::cache_dir().join(format!("overlay-{id}-{}.bgra", slot.1 % 8));
+            if std::fs::write(&path, px).is_err() {
+                continue;
+            }
+            slot.0 = Some(hash);
+            let _ = self.cmd.send(json!(["overlay-add", id, x, y, path.to_string_lossy(), 0, "bgra", w, h, w * 4]));
+        }
     }
 
     pub fn command(&self, args: Value) {
@@ -588,6 +629,14 @@ impl Drop for Player {
         }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
+        }
+        // the copy of your cookies given to mpv (and its yt-dlp)
+        let _ = std::fs::remove_file(crate::store::cache_dir().join("cookies-mpv.txt"));
+        // the full screen bars' pictures
+        for id in 1..=2 {
+            for n in 0..8 {
+                let _ = std::fs::remove_file(crate::store::cache_dir().join(format!("overlay-{id}-{n}.bgra")));
+            }
         }
     }
 }

@@ -102,19 +102,20 @@ impl App {
         // ambient mode: the video's colors glow around the player (not in theater mode,
         // where the player spans the window)
         if self.settings.ambient && !theater && self.popout.is_none() {
-            let id = self.now.as_ref().map(|n| n.video.id.clone()).unwrap_or_default();
-            if let Some(g) = self.images.glow(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")) {
+            if let Some(g) = self.ambient_glow(ui.ctx()) {
                 let whole = Rect::from_min_max(video.min, controls.max);
                 // the glow reaches up behind the top bar (which has no fill), so there's no
                 // hard edge where the page starts
                 let bounds = Rect::from_min_max(pos2(r.left(), ui.ctx().content_rect().top()), r.max);
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(bounds);
-                crate::look::ambient(&painter, whole, bounds, &g, if p.dark { 0.75 } else { 0.45 });
+                crate::look::ambient(&painter, whole, video, bounds, &g, if p.dark { 0.6 } else { 0.4 }, p.dark);
             }
         }
         self.video_area(ui, video, acts);
+        self.controls_in_glow = self.settings.ambient && !theater && self.popout.is_none();
         self.controls(ui, controls, false, acts);
+        self.controls_in_glow = false;
 
         // below the player: info + comments, related on the right
         let (info, side) = if theater {
@@ -206,9 +207,50 @@ impl App {
 
     /// The video rect: mpv draws here. Clicks and the wheel come to us (the video window
     /// is input-transparent).
+    /// The glow's colors: the video's at this moment (from its storyboard, the seek bar's
+    /// preview frames), else its thumbnail's; a change fades in over a moment.
+    fn ambient_glow(&mut self, ctx: &egui::Context) -> Option<std::sync::Arc<crate::images::Glow>> {
+        use std::sync::Arc;
+        let id = self.now.as_ref().map(|n| n.video.id.clone())?;
+        let st = self.snap();
+        let live = crate::streams::storyboard(&id).filter(|_| st.duration > 0.0).and_then(|sb| {
+            let (url, col, row) = sb.frame(st.time, st.duration);
+            self.images.glow_tile(&url, col, row, sb.w, sb.h).map(|g| (format!("{url}#{col}.{row}"), g))
+        });
+        let thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+        let target = live.or_else(|| self.images.glow(&thumb).map(|g| (thumb, g)));
+        let now = ctx.input(|i| i.time);
+        if let Some((key, g)) = target {
+            if key != self.glow_key {
+                // a new video starts from its own colors, not the last one's
+                // (storyboard and thumbnail URLs both have the video's id in them)
+                self.glow_from = if self.glow_key.contains(&id) { self.glow_shown.clone() } else { None };
+                self.glow_key = key;
+                self.glow_to = Some(g);
+                self.glow_since = now;
+            }
+        }
+        let to = self.glow_to.clone()?;
+        let k = ((now - self.glow_since) / 0.9) as f32;
+        let shown = match &self.glow_from {
+            Some(from) if k < 1.0 => {
+                ctx.request_repaint();
+                let e = k * k * (3.0 - 2.0 * k);
+                Arc::new(crate::images::Glow::mix(from, &to, e))
+            }
+            _ => to,
+        };
+        self.glow_shown = Some(shown.clone());
+        Some(shown)
+    }
+
     fn video_area(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let p = self.pal;
-        ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        // (full screen with the video showing: nothing under the bars mpv draws, so their
+        // see-through parts stay see-through)
+        if !(self.fullscreen && self.overlay_video) {
+            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        }
         if self.popout.is_some() {
             // the video is in the pop-out window
             let c = r.center();
@@ -374,7 +416,17 @@ impl App {
     pub fn controls(&mut self, ui: &mut Ui, r: Rect, compact: bool, acts: &mut Vec<Act>) {
         let p = self.pal;
         let st = self.snap();
-        ui.painter().rect_filled(r, 0.0, if self.fullscreen { Color32::from_black_alpha(235) } else { p.bg });
+        if self.fullscreen {
+            // over the video, the bar is a shade the caller drew (or solid until it shows)
+            if !self.overlay_video {
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(235));
+            }
+        } else if self.controls_in_glow {
+            // no fill: the glow runs on under the controls, so they're part of it rather than
+            // a box under the video
+        } else {
+            ui.painter().rect_filled(r, 0.0, p.bg);
+        }
         let fg = if self.fullscreen { Color32::WHITE } else { p.text };
         let pal = if self.fullscreen { theme::pal(true) } else { p };
         let seek = Rect::from_min_size(r.min, vec2(r.width(), 16.0));
@@ -899,8 +951,9 @@ impl App {
             let has_link = line.split_whitespace().any(|w| is_url(w) || crate::yt::parse_clock(w.trim_matches(|c: char| !c.is_ascii_digit() && c != ':')).is_some() && w.contains(':'));
             if !has_link {
                 let g = bidi::galley(ui.painter(), line, font(14.0), p.text, width, if max_lines == usize::MAX { 50 } else { 2 });
-                let (r, _) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::hover());
-                ui.painter().galley(pos2(bidi::draw_x(&g, r.left(), r.right()), r.top()), g, p.text);
+                let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::click_and_drag());
+                // drawn through egui's label selection, so the text can be selected and copied
+                egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos2(bidi::draw_x(&g, r.left(), r.right()), r.top()), g, p.text, egui::Stroke::NONE);
                 continue;
             }
             // One wrapped text block per line, with the links as clickable character ranges
@@ -949,7 +1002,7 @@ impl App {
             job.wrap.max_width = width;
             job.wrap.max_rows = if max_lines == usize::MAX { 50 } else { 2 };
             let g = ui.painter().layout_job(job);
-            let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::click_and_drag());
             // the link under the pointer, if any
             let hit = resp.hover_pos().and_then(|pos| {
                 let rel = pos - r.min;
@@ -960,7 +1013,7 @@ impl App {
                     inside.then(|| links.iter().position(|(range, _)| range.contains(&i))).flatten()
                 })
             });
-            ui.painter().galley(r.min, g, p.text);
+            egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, r.min, g, p.text, egui::Stroke::NONE);
             if let Some(k) = hit {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 let resp = match &links[k].1 {
@@ -1226,24 +1279,51 @@ impl App {
     }
 
     pub fn watch_fullscreen(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
-        ui.painter().rect_filled(r, 0.0, Color32::BLACK);
         let st = self.snap();
+        // while the video shows, the bars are handed to mpv to draw over it, see-through
+        // (fading out toward the middle, as on YouTube); until then they're ours, solid
+        let overlay = st.has_player && st.error.is_none() && self.popout.is_none() && self.now.is_some();
+        self.overlay_video = overlay;
+        if !overlay {
+            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        }
         let popup_open = egui::Popup::is_any_open(ui.ctx());
         let show = st.paused || popup_open || self.mouse_moved.elapsed().as_secs_f32() < 2.5 || ui.rect_contains_pointer(Rect::from_min_max(pos2(r.left(), r.bottom() - CONTROLS_H - 20.0), r.max));
         self.video_area(ui, r, acts);
         if show {
             let controls = Rect::from_min_size(pos2(r.left(), r.bottom() - CONTROLS_H), vec2(r.width(), CONTROLS_H));
+            let below = Rect::from_min_max(pos2(r.left(), controls.top() - 90.0), r.max);
+            if overlay {
+                gradient(ui.painter(), below, &[(0.0, 0), (90.0 / below.height(), 120), (1.0, 200)]);
+            }
             self.controls(ui, controls, false, acts);
-            self.video_holes.push(controls);
+            if overlay {
+                self.overlay_rects.push(below);
+            } else {
+                self.video_holes.push(controls);
+            }
             // title at the top
             if let Some(n) = &self.now {
                 let v = n.video.clone();
                 let t = self.title_of(&v).into_owned();
                 let top = Rect::from_min_size(r.min, vec2(r.width(), 52.0));
-                ui.painter().rect_filled(top, 0.0, Color32::from_black_alpha(235));
+                let shade = Rect::from_min_size(r.min, vec2(r.width(), 110.0));
+                if overlay {
+                    gradient(ui.painter(), shade, &[(0.0, 190), (0.5, 110), (1.0, 0)]);
+                } else {
+                    ui.painter().rect_filled(top, 0.0, Color32::from_black_alpha(235));
+                }
                 let g = bidi::galley(ui.painter(), &t, bold(18.0), Color32::WHITE, r.width() - 40.0, 1);
                 ui.painter().galley(pos2(r.left() + 20.0, top.center().y - g.size().y / 2.0), g, Color32::WHITE);
-                self.video_holes.push(top);
+                if overlay {
+                    self.overlay_rects.push(shade);
+                } else {
+                    self.video_holes.push(top);
+                }
+            }
+            if overlay {
+                let ppp = ui.ctx().pixels_per_point();
+                self.overlay_origin = [(r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32];
             }
             let left = (2.6 - self.mouse_moved.elapsed().as_secs_f32()).max(0.05);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(left));
@@ -1338,4 +1418,21 @@ fn morph_button(ui: &mut Ui, r: Rect, salt: &str, icons: (&str, &str), on: bool,
         }
     }
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+/// Fills `r` with black whose opacity runs top to bottom through `stops` (fraction, alpha).
+fn gradient(painter: &egui::Painter, r: Rect, stops: &[(f32, u8)]) {
+    let mut mesh = egui::Mesh::default();
+    for (i, (f, a)) in stops.iter().enumerate() {
+        let y = r.top() + r.height() * f.clamp(0.0, 1.0);
+        let c = Color32::from_black_alpha(*a);
+        mesh.colored_vertex(pos2(r.left(), y), c);
+        mesh.colored_vertex(pos2(r.right(), y), c);
+        if i > 0 {
+            let b = (i as u32 - 1) * 2;
+            mesh.add_triangle(b, b + 1, b + 2);
+            mesh.add_triangle(b + 1, b + 3, b + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }

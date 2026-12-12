@@ -196,7 +196,8 @@ pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlE
 
 /// Opens Explorer with the file selected.
 pub fn show_in_folder(path: &Path) {
-    let _ = Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let _ = Command::new(windows.join("explorer.exe")).arg(format!("/select,{}", path.display())).spawn();
 }
 
 /// Subscriptions of a signed-in browser (yt-dlp reads the browser's YouTube cookies).

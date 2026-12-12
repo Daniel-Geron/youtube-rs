@@ -100,6 +100,18 @@ impl Glow {
         // YouTube's 4:3 "hq" thumbnails have black bars top and bottom: crop to 16:9
         let (w, h) = (img.width(), img.height());
         let img = if w * 3 == h * 4 { img.crop_imm(0, h / 8, w, h * 3 / 4) } else { img };
+        Some(Self::from_image(&img))
+    }
+
+    /// Between `a` (t = 0) and `b` (t = 1), for fading from one to the other.
+    pub fn mix(a: &Glow, b: &Glow, t: f32) -> Glow {
+        let px = a.px.iter().zip(&b.px).map(|(x, y)| [x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t]).collect();
+        let (ta, tb) = (a.tint, b.tint);
+        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+        Glow { w: b.w, h: b.h, px, tint: egui::Color32::from_rgb(l(ta.r(), tb.r()), l(ta.g(), tb.g()), l(ta.b(), tb.b())) }
+    }
+
+    fn from_image(img: &image::DynamicImage) -> Glow {
         let small = img.resize_exact(Self::W, Self::H, image::imageops::FilterType::Triangle);
         let small = image::imageops::blur(&small.to_rgb8(), 1.0);
         let px: Vec<[f32; 3]> = small.pixels().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
@@ -111,7 +123,7 @@ impl Glow {
         let peak = vivid.iter().cloned().fold(1.0f32, f32::max);
         let lift = if peak < 150.0 { 150.0 / peak } else { 1.0 };
         let t = vivid.map(|c| (c * lift).min(255.0) as u8);
-        Some(Glow { w: Self::W as usize, h: Self::H as usize, px, tint: egui::Color32::from_rgb(t[0], t[1], t[2]) })
+        Glow { w: Self::W as usize, h: Self::H as usize, px, tint: egui::Color32::from_rgb(t[0], t[1], t[2]) }
     }
 
     /// The color at (u, v) in 0..1 (clamped), bilinear.
@@ -204,6 +216,40 @@ impl Images {
         None
     }
 
+    /// The glow of one frame of a storyboard sheet (`col`, `row`, frames `w`×`h` pixels):
+    /// the video's colors at that moment. The whole sheet is worked out at once.
+    pub fn glow_tile(&mut self, url: &str, col: u32, row: u32, w: u32, h: u32) -> Option<Arc<Glow>> {
+        let key = format!("{url}#{col}.{row}");
+        if let Some(g) = self.glows.get(&key) {
+            return g.clone();
+        }
+        let sheet = format!("{url}#");
+        if self.glows.contains_key(&sheet) {
+            return None; // the sheet is on its way
+        }
+        self.glows.insert(sheet.clone(), None);
+        let (url, tx, ctx) = (url.to_string(), self.gtx.clone(), self.ctx.clone());
+        self.pool.push(move || {
+            let path = cache_path(&url);
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => Some(b),
+                Err(_) => crate::yt::get_bytes(&url).ok().inspect(|b| {
+                    let _ = std::fs::write(&path, b);
+                }),
+            };
+            if let Some(img) = bytes.and_then(|b| image::load_from_memory(&b).ok()) {
+                for r in 0..img.height() / h.max(1) {
+                    for c in 0..img.width() / w.max(1) {
+                        let tile = img.crop_imm(c * w, r * h, w, h);
+                        let _ = tx.send((format!("{url}#{c}.{r}"), Some(Glow::from_image(&tile))));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+        None
+    }
+
     /// How far `url` has faded in: 0 when it just arrived, 1 after a moment (asks for the
     /// frames in between).
     pub fn fade(&self, url: &str) -> f32 {
@@ -225,7 +271,7 @@ impl Images {
     pub fn poll(&mut self) {
         self.frame += 1;
         while let Ok((url, g)) = self.grx.try_recv() {
-            if self.glows.len() > 40 {
+            if self.glows.len() > 300 {
                 self.glows.retain(|_, g| g.is_none());
             }
             self.glows.insert(url, g.map(Arc::new));

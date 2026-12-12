@@ -116,26 +116,40 @@ struct Prep<'a> {
 }
 
 pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32) {
-    paint_bands(target, textures, prims, ppp, true);
+    paint_bands(target, textures, prims, ppp, [0.0, 0.0], true);
 }
 
-fn paint_bands(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32, parallel: bool) {
+/// Paints the part of the frame at `origin` (pixels) into `target` (which is that part's size).
+pub fn paint_region(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32, origin: [f32; 2]) {
+    paint_bands(target, textures, prims, ppp, origin, true);
+}
+
+fn paint_bands(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32, origin: [f32; 2], parallel: bool) {
     let preps: Vec<Prep> = prims
         .iter()
         .filter_map(|p| {
             let Primitive::Mesh(mesh) = &p.primitive else { return None };
             let tex = textures.map.get(&mesh.texture_id)?;
             let clip = [
-                ((p.clip_rect.min.x * ppp).round().max(0.0) as usize).min(target.w),
-                ((p.clip_rect.min.y * ppp).round().max(0.0) as usize).min(target.h),
-                ((p.clip_rect.max.x * ppp).round().max(0.0) as usize).min(target.w),
-                ((p.clip_rect.max.y * ppp).round().max(0.0) as usize).min(target.h),
+                ((p.clip_rect.min.x * ppp - origin[0]).round().max(0.0) as usize).min(target.w),
+                ((p.clip_rect.min.y * ppp - origin[1]).round().max(0.0) as usize).min(target.h),
+                ((p.clip_rect.max.x * ppp - origin[0]).round().max(0.0) as usize).min(target.w),
+                ((p.clip_rect.max.y * ppp - origin[1]).round().max(0.0) as usize).min(target.h),
             ];
             if clip[0] >= clip[2] || clip[1] >= clip[3] {
                 return None;
             }
             // shrink the clip to the mesh's own bounds, so bands it can't touch skip it whole
-            let verts: Vec<V> = mesh.vertices.iter().map(|v| conv(v, ppp)).collect();
+            let verts: Vec<V> = mesh
+                .vertices
+                .iter()
+                .map(|v| {
+                    let mut c = conv(v, ppp);
+                    c.x -= origin[0];
+                    c.y -= origin[1];
+                    c
+                })
+                .collect();
             let (mut y_lo, mut y_hi) = (f32::MAX, f32::MIN);
             for v in &verts {
                 y_lo = y_lo.min(v.y);
@@ -440,7 +454,7 @@ mod tests {
         let prims = t.tessellate_shapes(shapes.into_iter().map(|shape| ClippedShape { clip_rect: clip, shape, transform_after_tessellation: Default::default() }).collect());
         let run = |parallel: bool| {
             let mut buf = vec![0x0f0f0fu32; w * h];
-            paint_bands(&mut Target { buf: &mut buf, w, h }, &tex, &prims, 1.0, parallel);
+            paint_bands(&mut Target { buf: &mut buf, w, h }, &tex, &prims, 1.0, [0.0, 0.0], parallel);
             buf
         };
         assert!(run(true) == run(false), "banded render differs from a single pass");
