@@ -48,15 +48,89 @@ fn steps(a: f32, b: f32, n: usize) -> impl Iterator<Item = f32> {
 /// A tint washing down from the top-left of the window: the playing video's color, or the
 /// brand red when nothing plays. Faint, so text stays easy to read.
 pub fn backdrop(painter: &Painter, r: Rect, tint: Color32, dark: bool) {
-    let c = [tint.r() as f32, tint.g() as f32, tint.b() as f32];
-    let strength = if dark { 0.30 } else { 0.14 };
-    grid(painter, r, 4, 4, Rect::NOTHING, |p| {
+    let b = Backdrop { r, tint, dark };
+    grid(painter, r, 4, 4, Rect::NOTHING, |p| b.at(p));
+}
+
+/// The backdrop's parameters, kept so what's under a point can be worked out again.
+#[derive(Clone, Copy, Debug)]
+pub struct Backdrop {
+    pub r: Rect,
+    pub tint: Color32,
+    pub dark: bool,
+}
+
+impl Backdrop {
+    fn at(&self, p: Pos2) -> ([f32; 3], f32) {
+        let (r, tint) = (self.r, self.tint);
+        let c = [tint.r() as f32, tint.g() as f32, tint.b() as f32];
+        let strength = if self.dark { 0.30 } else { 0.14 };
+        if !r.contains(p) {
+            return (c, 0.0);
+        }
         let fx = (p.x - r.left()) / r.width().max(1.0);
         let fy = (p.y - r.top()) / r.height().max(1.0);
         // strongest in the top-left corner, gone by the bottom of `r` (the caller passes the
         // window's upper part only, so the rest isn't blended for nothing)
         let a = strength * (1.0 - fx * 0.6).max(0.0) * (1.0 - fy).max(0.0).powf(1.6);
         (c, a)
+    }
+}
+
+/// The ambient glow's parameters (see [`ambient`]).
+#[derive(Clone, Copy)]
+pub struct Ambient<'a> {
+    pub glow_rect: Rect,
+    pub hole: Rect,
+    pub bounds: Rect,
+    pub glow: &'a Glow,
+    pub strength: f32,
+    pub dark: bool,
+}
+
+impl Ambient<'_> {
+    fn reach(&self) -> f32 {
+        (self.glow_rect.width() * 0.2).clamp(90.0, 240.0)
+    }
+
+    fn at(&self, p: Pos2) -> ([f32; 3], f32) {
+        let (w, hole, reach) = (self.glow_rect, self.hole, self.reach());
+        let u = (p.x - hole.left()) / hole.width();
+        let v = (p.y - hole.top()) / hole.height();
+        let c = vivid(self.glow.sample(u, v), self.dark);
+        if !self.bounds.contains(p) {
+            return (c, 0.0);
+        }
+        let dx = (w.left() - p.x).max(p.x - w.right()).max(0.0);
+        let dy = (w.top() - p.y).max(p.y - w.bottom()).max(0.0);
+        let d = ((dx * dx + dy * dy).sqrt() / reach).min(1.0);
+        // strongest at the player, easing out to nothing at the far edge
+        let t = 1.0 - d;
+        (c, self.strength * t * t)
+    }
+}
+
+/// A soft edge where scrolled content meets `strip`'s top: the page's own background (base
+/// color, backdrop tint and glow, worked out per point) painted over it, opaque at the top
+/// and fading out downward, times `amount` (0 = no fade).
+pub fn fade_top(painter: &Painter, strip: Rect, bg: Color32, backdrop: Option<&Backdrop>, glow: Option<&Ambient>, amount: f32) {
+    if amount <= 0.0 || strip.width() <= 0.0 || strip.height() <= 0.0 {
+        return;
+    }
+    let xs: Vec<f32> = steps(strip.left(), strip.right(), 32).chain(std::iter::once(strip.right())).collect();
+    let ys: Vec<f32> = steps(strip.top(), strip.bottom(), 10).chain(std::iter::once(strip.bottom())).collect();
+    let base = [bg.r() as f32, bg.g() as f32, bg.b() as f32];
+    let over = |c: [f32; 3], (top, a): ([f32; 3], f32)| [0, 1, 2].map(|i| c[i] * (1.0 - a) + top[i] * a);
+    grid_at(painter, &xs, &ys, Rect::NOTHING, |p| {
+        let mut c = base;
+        if let Some(b) = backdrop {
+            c = over(c, b.at(p));
+        }
+        if let Some(g) = glow {
+            c = over(c, g.at(p));
+        }
+        let t = ((p.y - strip.top()) / strip.height()).clamp(0.0, 1.0);
+        (c, amount * (1.0 - t) * (1.0 - t))
     });
 }
 
@@ -64,7 +138,8 @@ pub fn backdrop(painter: &Painter, r: Rect, tint: Color32, dark: bool) {
 /// ambient mode does. `glow_rect` is the player with its controls (the glow surrounds both
 /// and shows under the controls too); `hole` the video itself, which is painted over it.
 pub fn ambient(painter: &Painter, glow_rect: Rect, hole: Rect, bounds: Rect, glow: &Glow, strength: f32, dark: bool) {
-    let reach = (glow_rect.width() * 0.2).clamp(90.0, 240.0);
+    let amb = Ambient { glow_rect, hole, bounds, glow, strength, dark };
+    let reach = amb.reach();
     let area = glow_rect.expand(reach).intersect(bounds);
     if area.width() <= 0.0 || area.height() <= 0.0 {
         return;
@@ -77,18 +152,7 @@ pub fn ambient(painter: &Painter, glow_rect: Rect, hole: Rect, bounds: Rect, glo
     ys.push(area.bottom());
     xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-    grid_at(painter, &xs, &ys, hole, |p| {
-        let u = (p.x - hole.left()) / hole.width();
-        let v = (p.y - hole.top()) / hole.height();
-        let c = vivid(glow.sample(u, v), dark);
-        let dx = (w.left() - p.x).max(p.x - w.right()).max(0.0);
-        let dy = (w.top() - p.y).max(p.y - w.bottom()).max(0.0);
-        let d = ((dx * dx + dy * dy).sqrt() / reach).min(1.0);
-        // strongest at the player, easing out to nothing at the far edge
-        let t = 1.0 - d;
-        let a = strength * t * t;
-        (c, a)
-    });
+    grid_at(painter, &xs, &ys, hole, |p| amb.at(p));
 }
 
 /// A little more color, so light videos glow in their colors rather than a grey haze.

@@ -267,6 +267,8 @@ pub struct App {
     pub overlay_video: bool,
     /// the controls sit in the ambient glow: see-through, so it shows
     pub controls_in_glow: bool,
+    /// this frame's backdrop tint (for soft edges painted in the page's own background)
+    pub backdrop: Option<crate::look::Backdrop>,
     /// ambient mode: the glow shown (fading from `glow_from` to `glow_to`, keyed by what it's
     /// from, since `glow_since`)
     pub glow_key: String,
@@ -377,6 +379,7 @@ impl App {
             overlay_origin: [0, 0],
             overlay_video: false,
             controls_in_glow: false,
+            backdrop: None,
             glow_key: String::new(),
             glow_from: None,
             glow_to: None,

@@ -21,9 +21,12 @@ impl App {
         if !(self.fullscreen && matches!(self.page, Page::Watch)) {
             ui.painter().rect_filled(full, 0.0, self.pal.bg);
         }
+        self.backdrop = None;
         if !self.fullscreen {
             let tint = self.page_tint();
-            crate::look::backdrop(ui.painter(), Rect::from_min_size(full.min, vec2(full.width(), full.height() * 0.6)), tint, self.pal.dark);
+            let r = Rect::from_min_size(full.min, vec2(full.width(), full.height() * 0.6));
+            crate::look::backdrop(ui.painter(), r, tint, self.pal.dark);
+            self.backdrop = Some(crate::look::Backdrop { r, tint, dark: self.pal.dark });
         }
         let mut acts: Vec<Act> = vec![];
         self.video_rect = None;
@@ -142,15 +145,21 @@ impl App {
             x += 36.0;
         }
 
+        // in a narrow window the search box needs the room: the logo loses its name, and
+        // the keep-on-top (then the downloads) button goes (both are in Settings / the sidebar)
+        let narrow = r.width() < 820.0;
+        let very_narrow = r.width() < 600.0;
         // logo
-        let logo = Rect::from_min_size(pos2(x + 10.0, cy - 14.0), vec2(112.0, 28.0));
+        let logo = Rect::from_min_size(pos2(x + 10.0, cy - 14.0), vec2(if narrow { 29.0 } else { 112.0 }, 28.0));
         controls.push(logo);
         let lr = ui.interact(logo, Id::new("logo"), Sense::click());
         let badge = Rect::from_min_size(pos2(logo.left(), cy - 10.0), vec2(29.0, 20.0));
         ui.painter().rect_filled(badge, 6.0, p.accent);
         let tri = vec![pos2(badge.left() + 11.0, badge.top() + 5.5), pos2(badge.left() + 11.0, badge.bottom() - 5.5), pos2(badge.left() + 20.0, badge.center().y)];
         ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
-        ui.painter().text(pos2(badge.right() + 5.0, cy), Align2::LEFT_CENTER, "YouTube", bold(19.0), p.text);
+        if !narrow {
+            ui.painter().text(pos2(badge.right() + 5.0, cy), Align2::LEFT_CENTER, "YouTube", bold(19.0), p.text);
+        }
         if lr.clicked() {
             acts.push(Act::Go(Page::Home));
         }
@@ -245,37 +254,43 @@ impl App {
         if icon_button(ui, sr, icon::SETTINGS, 17.0, p, "Settings (Ctrl+,)").clicked() {
             acts.push(Act::Go(Page::Settings));
         }
-        rx -= 42.0;
-        let active = self.downloads.iter().filter(|d| d.done.is_none() && d.error.is_none()).count();
-        let dr = Rect::from_center_size(pos2(rx, cy), vec2(38.0, 38.0));
-        controls.push(dr);
-        if icon_button(ui, dr, icon::DOWNLOAD, 17.0, p, "Downloads").clicked() {
-            acts.push(Act::Go(Page::Downloads));
+        let mut icons_left = sr.left();
+        if !very_narrow {
+            rx -= 42.0;
+            let active = self.downloads.iter().filter(|d| d.done.is_none() && d.error.is_none()).count();
+            let dr = Rect::from_center_size(pos2(rx, cy), vec2(38.0, 38.0));
+            controls.push(dr);
+            if icon_button(ui, dr, icon::DOWNLOAD, 17.0, p, "Downloads").clicked() {
+                acts.push(Act::Go(Page::Downloads));
+            }
+            if active > 0 {
+                let b = Rect::from_center_size(pos2(dr.right() - 8.0, dr.top() + 9.0), vec2(16.0, 16.0));
+                ui.painter().circle_filled(b.center(), 8.0, p.accent);
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, active.to_string(), bold(10.5), Color32::WHITE);
+            }
+            icons_left = dr.left();
         }
-        if active > 0 {
-            let b = Rect::from_center_size(pos2(dr.right() - 8.0, dr.top() + 9.0), vec2(16.0, 16.0));
-            ui.painter().circle_filled(b.center(), 8.0, p.accent);
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, active.to_string(), bold(10.5), Color32::WHITE);
+        if !narrow {
+            rx -= 42.0;
+            let pin = if self.on_top { icon::UNPIN } else { icon::PIN };
+            let pr = Rect::from_center_size(pos2(rx, cy), vec2(38.0, 38.0));
+            controls.push(pr);
+            if self.on_top {
+                ui.painter().rect_filled(pr.shrink(2.0), 17.0, p.surface);
+            }
+            if icon_button(ui, pr, pin, 15.0, p, if self.on_top { "Stop keeping on top" } else { "Keep window on top" }).clicked() {
+                let on = !self.on_top;
+                self.set_on_top(on);
+                self.settings.always_on_top = on;
+                self.settings_dirty = true;
+            }
+            icons_left = pr.left();
         }
-        rx -= 42.0;
-        let pin = if self.on_top { icon::UNPIN } else { icon::PIN };
-        let pr = Rect::from_center_size(pos2(rx, cy), vec2(38.0, 38.0));
-        controls.push(pr);
-        if self.on_top {
-            ui.painter().rect_filled(pr.shrink(2.0), 17.0, p.surface);
-        }
-        if icon_button(ui, pr, pin, 15.0, p, if self.on_top { "Stop keeping on top" } else { "Keep window on top" }).clicked() {
-            let on = !self.on_top;
-            self.set_on_top(on);
-            self.settings.always_on_top = on;
-            self.settings_dirty = true;
-        }
-        let icons_left = pr.left();
 
         // search: one rounded field, the icon inside, centered in the space between
         let left_lim = logo.right() + 24.0;
         let right_lim = icons_left - 14.0;
-        let w = (right_lim - left_lim).min(620.0).max(160.0);
+        let w = (right_lim - left_lim).min(620.0).max(120.0);
         let sx = (r.center().x - w / 2.0).min(right_lim - w).max(left_lim);
         let sbox = Rect::from_min_size(pos2(sx, cy - 19.0), vec2(w, 38.0));
         controls.push(sbox);
@@ -1327,66 +1342,111 @@ impl App {
             return;
         };
         let videos: Vec<Video> = data.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.clone()) } else { None }).filter(|v| self.show_video(v, false)).collect();
-        let (title, channel, id) = (data.title.clone(), data.channel.clone(), pl.id.clone());
+        let (title, channel, desc, id) = (data.title.clone(), data.channel.clone(), data.description.clone(), pl.id.clone());
         let has_more = data.page.cont.is_some();
+        let count = format!("{channel}{}{} videos", if channel.is_empty() { "" } else { " • " }, videos.len());
         let mut near_end = false;
-        egui::ScrollArea::vertical().id_salt(("pl", &id)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                ui.vertical(|ui| {
-                    let w = (ui.available_width() - 24.0).min(1000.0);
-                    ui.set_width(w);
-                    ui.add_space(20.0);
-                    ui.label(egui::RichText::new(&title).font(bold(26.0)).color(p.text));
-                    ui.label(egui::RichText::new(format!("{channel}{}{} videos", if channel.is_empty() { "" } else { " • " }, videos.len())).color(p.dim));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if let Some(first) = videos.first() {
-                            if pill(ui, Rect::from_min_size(ui.cursor().min, vec2(120.0, 38.0)), &format!("{}  Play all", icon::PLAY), true, p).clicked() {
-                                acts.push(Act::Play(first.clone(), Some(0.0), Some(id.clone())));
-                            }
-                            ui.add_space(128.0);
-                        }
-                        if ui.add(egui::Button::new(format!("{}  Open in browser", icon::EXPAND)).min_size(vec2(0.0, 38.0))).clicked() {
-                            acts.push(Act::Browser(format!("https://www.youtube.com/playlist?list={id}")));
-                        }
-                    });
-                    ui.add_space(16.0);
-                    let n = videos.len();
-                    for (i, v) in videos.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(vec2(30.0, 20.0), egui::Label::new(egui::RichText::new((i + 1).to_string()).color(p.dim)));
-                            ui.vertical(|ui| {
-                                let list = id.clone();
-                                let v2 = v.clone();
-                                let before = acts.len();
-                                self.video_row(ui, v, 200.0, acts, None);
-                                // rows here play inside the playlist
-                                if acts.len() > before {
-                                    if let Some(Act::Play(_, _, l)) = acts.last_mut() {
-                                        if l.is_none() {
-                                            *l = Some(list);
-                                        }
-                                    }
-                                }
-                                let _ = v2;
-                            });
-                        });
+        let full = ui.available_rect_before_wrap();
+        if full.width() >= 1000.0 {
+            // wide: the playlist's card on the left (its first video's picture, title,
+            // description and buttons), the videos beside it, scrolling on their own
+            let panel = Rect::from_min_size(full.min + vec2(24.0, 20.0), vec2(380.0, (full.height() - 40.0).max(200.0)));
+            ui.painter().rect_filled(panel, 18.0, p.surface);
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(18.0)).id_salt("pl-card"));
+            if let Some(first) = videos.first() {
+                let w = c.available_width();
+                let (th, _) = c.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::hover());
+                self.thumb(&mut c, th, first, 12);
+                c.add_space(14.0);
+            }
+            c.add(egui::Label::new(egui::RichText::new(&title).font(bold(24.0)).color(p.text)).wrap());
+            c.add_space(4.0);
+            c.label(egui::RichText::new(&count).color(p.dim));
+            c.add_space(12.0);
+            self.playlist_buttons(&mut c, &videos, &id, acts);
+            if !desc.is_empty() {
+                c.add_space(14.0);
+                egui::ScrollArea::vertical().id_salt(("pl-desc", &id)).auto_shrink([false, true]).show(&mut c, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&desc).font(font(13.5)).color(p.dim)).wrap());
+                });
+            }
+            let list = Rect::from_min_max(pos2(panel.right() + 24.0, full.top()), pos2(full.right() - 12.0, full.bottom()));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt("pl-list"));
+            egui::ScrollArea::vertical().id_salt(("pl", &id)).auto_shrink([false, false]).show(&mut c, |ui| {
+                ui.add_space(20.0);
+                ui.set_width((list.width() - 16.0).min(1000.0));
+                near_end = self.playlist_rows(ui, &videos, &id, has_more, acts);
+            });
+        } else {
+            egui::ScrollArea::vertical().id_salt(("pl", &id)).auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.vertical(|ui| {
+                        let w = (ui.available_width() - 24.0).min(1000.0);
+                        ui.set_width(w);
+                        ui.add_space(20.0);
+                        ui.label(egui::RichText::new(&title).font(bold(26.0)).color(p.text));
+                        ui.label(egui::RichText::new(&count).color(p.dim));
                         ui.add_space(8.0);
-                        if i + 5 >= n {
-                            near_end = true;
-                        }
-                    }
-                    if has_more {
-                        ui.vertical_centered(|ui| ui.spinner());
-                    }
-                    ui.add_space(30.0);
+                        self.playlist_buttons(ui, &videos, &id, acts);
+                        ui.add_space(16.0);
+                        near_end = self.playlist_rows(ui, &videos, &id, has_more, acts);
+                    });
                 });
             });
-        });
+        }
         if near_end && has_more && pl.more_seq == 0 {
             self.page_more_request(PageRef::Playlist(pl));
         }
+    }
+
+    /// Play all, Open in browser.
+    fn playlist_buttons(&mut self, ui: &mut Ui, videos: &[Video], id: &str, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        ui.horizontal(|ui| {
+            if let Some(first) = videos.first() {
+                if pill(ui, Rect::from_min_size(ui.cursor().min, vec2(120.0, 38.0)), &format!("{}  Play all", icon::PLAY), true, p).clicked() {
+                    acts.push(Act::Play(first.clone(), Some(0.0), Some(id.to_string())));
+                }
+                ui.add_space(128.0);
+            }
+            if ui.add(egui::Button::new(format!("{}  Open in browser", icon::EXPAND)).min_size(vec2(0.0, 38.0))).clicked() {
+                acts.push(Act::Browser(format!("https://www.youtube.com/playlist?list={id}")));
+            }
+        });
+    }
+
+    /// The numbered videos; true when the last few are showing (time to load more).
+    fn playlist_rows(&mut self, ui: &mut Ui, videos: &[Video], id: &str, has_more: bool, acts: &mut Vec<Act>) -> bool {
+        let p = self.pal;
+        let mut near_end = false;
+        let n = videos.len();
+        for (i, v) in videos.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_sized(vec2(30.0, 20.0), egui::Label::new(egui::RichText::new((i + 1).to_string()).color(p.dim)));
+                ui.vertical(|ui| {
+                    let before = acts.len();
+                    self.video_row(ui, v, 200.0, acts, None);
+                    // rows here play inside the playlist
+                    if acts.len() > before {
+                        if let Some(Act::Play(_, _, l)) = acts.last_mut() {
+                            if l.is_none() {
+                                *l = Some(id.to_string());
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if i + 5 >= n {
+                near_end = true;
+            }
+        }
+        if has_more {
+            ui.vertical_centered(|ui| ui.spinner());
+        }
+        ui.add_space(30.0);
+        near_end
     }
 
     fn history_page(&mut self, ui: &mut Ui, q: &mut String, acts: &mut Vec<Act>) {
@@ -1776,7 +1836,7 @@ impl App {
                     ui.checkbox(&mut s.theater, "Theater mode (wide player, press T)");
                     ui.horizontal(|ui| {
                         ui.label("Volume");
-                        ui.add(egui::Slider::new(&mut s.volume, 0.0..=100.0).suffix("%"));
+                        ui.add(egui::Slider::new(&mut s.volume, 0.0..=100.0).fixed_decimals(0).suffix("%"));
                     });
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Appearance").font(bold(16.0)).color(p.text));

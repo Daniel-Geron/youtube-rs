@@ -101,6 +101,7 @@ impl App {
         let controls = Rect::from_min_size(pos2(video.left(), video.bottom()), vec2(video.width(), CONTROLS_H));
         // ambient mode: the video's colors glow around the player (not in theater mode,
         // where the player spans the window)
+        let mut glow = None;
         if self.settings.ambient && !theater && self.popout.is_none() {
             if let Some(g) = self.ambient_glow(ui.ctx()) {
                 let whole = Rect::from_min_max(video.min, controls.max);
@@ -109,7 +110,9 @@ impl App {
                 let bounds = Rect::from_min_max(pos2(r.left(), ui.ctx().content_rect().top()), r.max);
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(bounds);
-                crate::look::ambient(&painter, whole, video, bounds, &g, if p.dark { 0.6 } else { 0.4 }, p.dark);
+                let strength = if p.dark { 0.6 } else { 0.4 };
+                crate::look::ambient(&painter, whole, video, bounds, &g, strength, p.dark);
+                glow = Some((whole, video, bounds, g, strength));
             }
         }
         self.video_area(ui, video, acts);
@@ -171,6 +174,10 @@ impl App {
             });
             let room = out.content_size.y - out.inner_rect.height();
             ui.data_mut(|d| d.insert_temp(key, (out.state.offset().y, room)));
+            // scrolled: the column's top edge, under the player, fades instead of cutting off
+            let amb = glow.as_ref().map(|(w, h, b, g, s)| crate::look::Ambient { glow_rect: *w, hole: *h, bounds: *b, glow: g, strength: *s, dark: p.dark });
+            let strip = Rect::from_min_size(info.min, vec2(info.width(), 28.0));
+            crate::look::fade_top(ui.painter(), strip, p.bg, self.backdrop.as_ref(), amb.as_ref(), (out.state.offset().y / 28.0).min(1.0));
             let stuck = room <= 1.0 || (wheel < 0.0 && out.state.offset().y >= room - 1.0) || (wheel > 0.0 && out.state.offset().y <= 0.5);
             if over_info && wheel != 0.0 && stuck {
                 forward = wheel;
@@ -202,6 +209,9 @@ impl App {
             });
             let room = out.content_size.y - out.inner_rect.height();
             ui.data_mut(|d| d.insert_temp(key, (out.state.offset().y, room)));
+            let amb = glow.as_ref().map(|(w, h, b, g, s)| crate::look::Ambient { glow_rect: *w, hole: *h, bounds: *b, glow: g, strength: *s, dark: p.dark });
+            let strip = Rect::from_min_size(side.min - vec2(6.0, 0.0), vec2(side.width() + 12.0, 28.0));
+            crate::look::fade_top(ui.painter(), strip, p.bg, self.backdrop.as_ref(), amb.as_ref(), (out.state.offset().y / 28.0).min(1.0));
         }
     }
 

@@ -1147,6 +1147,7 @@ pub fn channel(id: &str, tab: ChannelTab) -> Result<Channel, String> {
 pub struct Playlist {
     pub title: String,
     pub channel: String,
+    pub description: String,
     pub page: Page,
 }
 
@@ -1157,7 +1158,18 @@ pub fn playlist(id: &str) -> Result<Playlist, String> {
     dedupe(&mut page);
     let title = v.pointer("/metadata/playlistMetadataRenderer/title").and_then(Value::as_str).unwrap_or("Playlist").to_string();
     let channel = v.get("header").and_then(|h| find(h, "ownerText").or_else(|| find(h, "ownerName"))).map(text).unwrap_or_default();
-    Ok(Playlist { title, channel, page })
+    // (newer page headers don't say whose it is: when every video is from one channel, that's it)
+    let mut channel = channel;
+    if channel.is_empty() {
+        let mut chans = page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.channel.as_str()) } else { None });
+        if let Some(first) = chans.next().filter(|c| !c.is_empty()) {
+            if chans.all(|c| c == first) {
+                channel = first.to_string();
+            }
+        }
+    }
+    let description = v.pointer("/metadata/playlistMetadataRenderer/description").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    Ok(Playlist { title, channel, description, page })
 }
 
 /// Channel ID for a `@handle`, `/c/name` or `/user/name` URL.
