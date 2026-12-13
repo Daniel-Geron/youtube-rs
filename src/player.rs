@@ -100,7 +100,7 @@ pub struct Player {
     seek_sum: std::cell::Cell<(f64, Option<Instant>)>,
     /// the pictures shown over the video (full screen's bars): per overlay, what's shown
     /// (a hash of place + pixels) and how many times its file was written
-    overlays: [(Option<u64>, u32); 2],
+    overlays: [(Option<u64>, u32); 3],
 }
 
 unsafe impl Send for Player {}
@@ -191,7 +191,7 @@ impl Player {
             trimmed: (0, None),
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
-            overlays: [(None, 0); 2],
+            overlays: [(None, 0); 3],
         }
     }
 
@@ -326,7 +326,7 @@ impl Player {
             reader(events, state, tx, wake);
         });
         self.started = true;
-        self.overlays = [(None, 0); 2];
+        self.overlays = [(None, 0); 3];
         Ok(())
     }
 

@@ -261,6 +261,8 @@ pub struct App {
     /// full screen: the bars, to be drawn by mpv over the video (see-through), and where the
     /// video window starts (pixels); `overlay_video` while they are
     pub overlay_rects: Vec<egui::Rect>,
+    /// the seek bar's preview popup in full screen, drawn by mpv on top of the bars
+    pub seek_tip: Option<egui::Rect>,
     pub overlay_origin: [i32; 2],
     pub overlay_video: bool,
     /// the controls sit in the ambient glow: see-through, so it shows
@@ -371,6 +373,7 @@ impl App {
             video_rect: None,
             video_holes: vec![],
             overlay_rects: vec![],
+            seek_tip: None,
             overlay_origin: [0, 0],
             overlay_video: false,
             controls_in_glow: false,
@@ -2153,7 +2156,10 @@ impl backend::App for App {
     }
 
     fn overlays(&mut self) -> Vec<egui::Rect> {
-        std::mem::take(&mut self.overlay_rects)
+        let mut v = std::mem::take(&mut self.overlay_rects);
+        // last, so mpv draws it over the bars
+        v.extend(self.seek_tip.take());
+        v
     }
 
     fn overlay_pixels(&mut self, parts: Vec<([i32; 4], Vec<u8>)>) {

@@ -11,7 +11,7 @@ use std::sync::RwLock;
 
 pub const ORIGIN: &str = "https://www.youtube.com";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Account {
     pub cookies: Vec<(String, String)>,
     pub browser: String,
@@ -119,6 +119,25 @@ pub fn sign_out() {
     }
     *ACCOUNT.write().unwrap() = None;
     let _ = std::fs::remove_file(file());
+}
+
+/// YouTube stopped taking the cookies `used` (the browser renewed its session, which ends
+/// the copy's after a few days): copies them again from the same browser, quietly, at most
+/// once every 10 minutes. True when there are newer cookies to retry with (also when another
+/// request already got them).
+pub fn refresh(used: &Account) -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match current() {
+        Some(now) if now != *used => return true,
+        None => return false,
+        _ => {}
+    }
+    if used.browser.is_empty() || last.is_some_and(|t| t.elapsed().as_secs() < 600) {
+        return false;
+    }
+    *last = Some(std::time::Instant::now());
+    sign_in(&used.browser).is_ok() && current().is_some_and(|now| now != *used)
 }
 
 /// Copies the YouTube cookies of a browser where you're signed in.

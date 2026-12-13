@@ -39,7 +39,21 @@ pub fn get_text(url: &str) -> Result<String, String> {
     r.body_mut().with_config().limit(20 << 20).read_to_string().map_err(|e| e.to_string())
 }
 
-fn post(endpoint: &str, mut body: Value) -> Result<Value, String> {
+fn post(endpoint: &str, body: Value) -> Result<Value, String> {
+    let account = crate::auth::current();
+    let v = post_as(endpoint, body.clone(), account.as_ref())?;
+    // signed in, but YouTube answered as if not: the copied cookies went stale, so copy them
+    // again from the browser and retry once
+    let logged_out = v.pointer("/responseContext/mainAppWebResponseContext/loggedOut").and_then(Value::as_bool) == Some(true);
+    if let Some(a) = account.filter(|_| logged_out) {
+        if crate::auth::refresh(&a) {
+            return post_as(endpoint, body, crate::auth::current().as_ref());
+        }
+    }
+    Ok(v)
+}
+
+fn post_as(endpoint: &str, mut body: Value, account: Option<&crate::auth::Account>) -> Result<Value, String> {
     body["context"] = json!({
         "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en", "gl": "US" }
     });
@@ -51,7 +65,7 @@ fn post(endpoint: &str, mut body: Value) -> Result<Value, String> {
         .header("X-YouTube-Client-Version", CLIENT_VERSION)
         .header("Origin", crate::auth::ORIGIN);
     // signed in: your own recommendations, subscriptions and history
-    if let Some(a) = crate::auth::current() {
+    if let Some(a) = account {
         let (cookie, auth) = a.headers();
         req = req.header("Cookie", cookie).header("Authorization", auth).header("X-Origin", crate::auth::ORIGIN).header("X-Goog-AuthUser", "0");
     }
@@ -95,6 +109,11 @@ pub struct Video {
     /// tokens for telling YouTube "Not interested" / "Don't recommend channel" (signed in)
     #[serde(skip)]
     pub feedback: Option<Box<(String, String)>>,
+    /// the channel's picture and a bit of the description, as search results give them
+    #[serde(skip)]
+    pub avatar: String,
+    #[serde(skip)]
+    pub snippet: String,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -204,6 +223,9 @@ pub struct Channel {
     pub info: ChannelItem,
     pub description: String,
     pub videos: Page,
+    /// the tab's sort orders ("Latest", "Popular", "Oldest"): label, the token that loads
+    /// the videos in that order, and whether it's the one shown
+    pub sorts: Vec<(String, String, bool)>,
 }
 
 // ------------------------------------------------------------------ JSON helpers
@@ -401,6 +423,8 @@ fn video_renderer(r: &Value) -> Option<Video> {
         live,
         progress: find(r, "thumbnailOverlayResumePlaybackRenderer").and_then(|o| o.get("percentDurationWatched")).and_then(Value::as_u64).unwrap_or(0).min(100) as u8,
         feedback: None,
+        avatar: last_thumb(find(r, "channelThumbnailWithLinkRenderer").and_then(|c| c.get("thumbnail"))),
+        snippet: r.pointer("/detailedMetadataSnippets/0/snippetText").or_else(|| r.get("descriptionSnippet")).map(text).unwrap_or_default(),
     })
 }
 
@@ -1088,6 +1112,16 @@ pub fn channel(id: &str, tab: ChannelTab) -> Result<Channel, String> {
     let selected = tabs.and_then(|t| t.iter().find(|t| find(t, "selected").and_then(Value::as_bool) == Some(true)));
     if let Some(t) = selected.or_else(|| tabs.and_then(|t| t.first())) {
         collect(t, &mut ch.videos);
+        let mut chips = vec![];
+        find_all(t, "chipViewModel", &mut chips);
+        ch.sorts = chips
+            .iter()
+            .filter_map(|c| {
+                let token = c.pointer("/tapCommand/innertubeCommand/continuationCommand/token").and_then(Value::as_str)?;
+                Some((s(c, "text"), token.to_string(), c.get("selected").and_then(Value::as_bool) == Some(true)))
+            })
+            .filter(|(label, _, _)| !label.is_empty())
+            .collect();
     }
     if tab == ChannelTab::Shorts {
         for i in &mut ch.videos.items {
@@ -1241,6 +1275,18 @@ not 3:00 a chapter
 
 #[cfg(test)]
 mod live_tests {
+    /// Signed in (with a saved sign-in), a stale one is renewed from the browser and the home
+    /// feed comes back. Hits YouTube and reads the browser's cookies.
+    #[test]
+    #[ignore]
+    fn signed_in_home() {
+        crate::auth::load();
+        assert!(crate::auth::signed_in(), "no saved sign-in");
+        let page = super::home().unwrap();
+        assert!(!page.items.is_empty());
+        eprintln!("home: {} items, me: {:?}", page.items.len(), super::me().map(|m| m.handle.len()));
+    }
+
     /// Hits YouTube; run with `cargo test -- --ignored`.
     #[test]
     #[ignore]

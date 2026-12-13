@@ -706,7 +706,7 @@ impl App {
             ui.painter().text(pos2(tx, y), Align2::LEFT_TOP, self.meta_line(v), small.clone(), p.dim);
             y += 26.0;
             if !v.channel.is_empty() {
-                let avatar = self.sub_avatar(&v.channel_id);
+                let avatar = self.sub_avatar(&v.channel_id).or_else(|| (!v.avatar.is_empty()).then(|| v.avatar.clone()));
                 let mut cx = tx;
                 if let Some(a) = avatar {
                     self.avatar(ui, Rect::from_min_size(pos2(tx, y - 2.0), vec2(24.0, 24.0)), &a, &v.channel);
@@ -718,6 +718,12 @@ impl App {
                 if chr.clicked() && !v.channel_id.is_empty() {
                     acts.push(Act::Channel(v.channel_id.clone()));
                 }
+                y += 30.0;
+            }
+            // a bit of the description (search results), where there's room for it
+            if !v.snippet.is_empty() && y + 34.0 <= r.bottom() {
+                let g = bidi::galley(ui.painter(), &v.snippet, font(12.5), p.dim, tw.min(720.0), 2);
+                ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw.min(720.0)), y), g, p.dim);
             }
         }
         if let Some(f) = extra {
@@ -1162,6 +1168,8 @@ impl App {
         let videos: Vec<Video> = items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.clone()) } else { None }).collect();
         let playlists: Vec<PlaylistItem> = items.iter().filter_map(|i| if let Item::Playlist(v) = i { Some(v.clone()) } else { None }).collect();
         let has_more = data.videos.cont.is_some();
+        let sorts = data.sorts.clone();
+        let mut new_sort = None;
         let mut new_tab = None;
         let tab = ch.tab;
         let loading = ch.loading;
@@ -1212,6 +1220,18 @@ impl App {
             });
             ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.line));
             ui.add_space(8.0);
+            // Latest / Popular / Oldest
+            if !sorts.is_empty() && tab != ChannelTab::Playlists {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (i, (label, _, on)) in sorts.iter().enumerate() {
+                        if chip(ui, label, *on, p).clicked() && !on {
+                            new_sort = Some(i);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
             if loading && tab == ChannelTab::Playlists {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| ui.spinner());
@@ -1254,12 +1274,42 @@ impl App {
             ch.loading = false;
             ch.more_seq = 0;
             // keep the header while the new tab loads
-            ch.data = Some(crate::yt::Channel { info: info.clone(), description: desc.clone(), videos: Default::default() });
+            ch.data = Some(crate::yt::Channel { info: info.clone(), description: desc.clone(), videos: Default::default(), sorts: vec![] });
             ch.loading = true;
             let seq = self.next_seq();
             ch.seq = seq;
             let id = info.id.clone();
             crate::app::spawn(&self.tx, &self.wake, move || crate::app::Msg::Channel(seq, crate::yt::channel(&id, t)));
+        } else if let Some(i) = new_sort {
+            // the same tab in another order: keep the header, reload the videos
+            let mut sorts = sorts;
+            for (j, s) in sorts.iter_mut().enumerate() {
+                s.2 = j == i;
+            }
+            let token = sorts[i].1.clone();
+            ch.more_seq = 0;
+            ch.data = Some(crate::yt::Channel { info: info.clone(), description: desc.clone(), videos: Default::default(), sorts: sorts.clone() });
+            ch.loading = true;
+            let seq = self.next_seq();
+            ch.seq = seq;
+            let (info, desc, id) = (info.clone(), desc.clone(), info.id.clone());
+            crate::app::spawn(&self.tx, &self.wake, move || {
+                let r = crate::yt::more("browse", &token).map(|mut videos| {
+                    for i in &mut videos.items {
+                        if let Item::Video(v) = i {
+                            v.short |= tab == ChannelTab::Shorts;
+                            if v.channel.is_empty() {
+                                v.channel = info.name.clone();
+                            }
+                            if v.channel_id.is_empty() {
+                                v.channel_id = id.clone();
+                            }
+                        }
+                    }
+                    crate::yt::Channel { info, description: desc, videos, sorts }
+                });
+                crate::app::Msg::Channel(seq, r)
+            });
         } else if near_end && has_more && ch.more_seq == 0 && !loading {
             self.page_more_request(PageRef::Channel(ch));
         }

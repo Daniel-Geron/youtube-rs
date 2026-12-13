@@ -392,19 +392,31 @@ impl App {
                 let uv = Rect::from_min_size(pos2(col as f32 * cw, row as f32 * ch), vec2(cw, ch));
                 Some((tex, uv, vec2(sb.w as f32, sb.h as f32) * (200.0 / sb.w as f32)))
             });
-            let lift = if frame.is_some() { 150.0 } else { 40.0 };
-            // centered over the pointer, kept inside the player, never wrapped
+            // centered over the pointer with its bottom just above the track (whatever its
+            // height), kept inside the player, never wrapped
             let text_w = ui.fonts_mut(|f| f.layout_no_wrap(tip.clone(), bold(13.0), Color32::WHITE).size().x);
             let w = text_w.max(frame.as_ref().map_or(0.0, |f| f.2.x)) + 16.0;
-            let x = (hp.x - w / 2.0).clamp(track.left(), (track.right() - w).max(track.left()));
-            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), Id::new("seek-tip"), egui::PopupAnchor::Position(pos2(x, track.top() - lift))).show(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                if let Some((tex, uv, size)) = &frame {
-                    let (r, _) = ui.allocate_exact_size(*size, Sense::hover());
-                    egui::Image::new(tex).uv(*uv).corner_radius(6).paint_at(ui, r);
-                }
-                ui.label(egui::RichText::new(tip).font(bold(13.0)));
-            });
+            let cx = hp.x.clamp(track.left() + w / 2.0, (track.right() - w / 2.0).max(track.left() + w / 2.0));
+            let shown = egui::Area::new(Id::new("seek-tip"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .pivot(egui::Align2::CENTER_BOTTOM)
+                .fixed_pos(pos2(cx, track.top() - 12.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        if let Some((tex, uv, size)) = &frame {
+                            let (r, _) = ui.allocate_exact_size(*size, Sense::hover());
+                            egui::Image::new(tex).uv(*uv).corner_radius(6).paint_at(ui, r);
+                        }
+                        ui.label(egui::RichText::new(tip).font(bold(13.0)));
+                    });
+                });
+            // over full screen's see-through bars, mpv draws it along with them (a hole in
+            // the video for our own copy would show a second one, lagging behind)
+            if self.fullscreen && self.overlay_video {
+                self.seek_tip = Some(shown.response.rect.expand(2.0));
+            }
         }
         if resp.drag_stopped() || resp.clicked() {
             if let Some(t) = drag_t {
@@ -1349,6 +1361,10 @@ impl App {
         };
         ctx.memory(|m| {
             for l in m.areas().visible_layer_ids() {
+                // full screen's seek preview is drawn by mpv with the bars, no hole for it
+                if l.id == Id::new("seek-tip") && self.fullscreen && self.overlay_video {
+                    continue;
+                }
                 if matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug) {
                     if let Some(a) = m.area_rect(l.id) {
                         holes.push(a.expand(2.0));
