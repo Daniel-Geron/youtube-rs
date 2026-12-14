@@ -46,6 +46,8 @@ pub struct Settings {
     pub theme: ThemePref,
     /// the video's colors glowing around the player and tinting the page
     pub ambient: bool,
+    /// the sidebar's rows in the user's order (keys from [`NAV`]; dragged into place)
+    pub nav_order: Vec<String>,
     // --- player (Enhancer for YouTube / Improve YouTube)
     /// highest video height to play (0 = best available)
     pub quality: u32,
@@ -133,6 +135,7 @@ impl Default for Settings {
             seek_step: 10.0,
             speed_overlay: true,
             ambient: true,
+            nav_order: vec![],
             sponsorblock: true,
             sb: Category::ALL.iter().map(|c| (*c, c.default_action())).collect(),
             dislikes: true,
@@ -337,4 +340,20 @@ mod tests {
         s.audio_only = true;
         assert_eq!(s.ytdl_format(), "ba/b");
     }
+}
+
+/// The sidebar's rows, in their default order.
+pub const NAV: [&str; 8] = ["home", "subs", "history", "later", "liked", "playlists", "downloads", "settings"];
+
+/// The sidebar's order: the saved one (unknown keys dropped), then any rows it doesn't have
+/// yet in their default places.
+pub fn nav_order(saved: &[String]) -> Vec<&'static str> {
+    let mut o: Vec<&'static str> = saved.iter().filter_map(|k| NAV.iter().find(|n| **n == k.as_str()).copied()).collect();
+    o.dedup_by(|a, b| a == b);
+    for (i, n) in NAV.iter().enumerate() {
+        if !o.contains(n) {
+            o.insert(i.min(o.len()), n);
+        }
+    }
+    o
 }

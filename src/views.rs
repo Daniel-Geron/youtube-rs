@@ -382,63 +382,79 @@ impl App {
         // signed in, Subscriptions is the feed of new videos (as on youtube.com); the channel
         // list is a "Manage" button there
         let subs_feed = self.signed_in && matches!(page, Page::Home) && self.home_tab == 1;
-        let entries: [(&str, &str, Page, bool); 6] = [
-            (icon::HOME, "Home", Page::Home, matches!(page, Page::Home) && !subs_feed),
-            (icon::SUBS, "Subscriptions", Page::Subscriptions, matches!(page, Page::Subscriptions) || subs_feed),
-            (icon::HISTORY, "History", Page::History(String::new()), matches!(page, Page::History(_))),
-            (icon::CLOCK, "Watch later", Page::WatchLater, matches!(page, Page::WatchLater)),
-            (icon::DOWNLOAD, "Downloads", Page::Downloads, matches!(page, Page::Downloads)),
-            (icon::SETTINGS, "Settings", Page::Settings, matches!(page, Page::Settings)),
-        ];
         let signed_in = self.signed_in;
+        // the rows, in the user's order (dragged into place; see `NAV`); Liked videos and
+        // Playlists are YouTube's, so only signed in
+        let order = crate::store::nav_order(&self.settings.nav_order);
+        let entries: Vec<(&'static str, &str, &str, Act, bool)> = order
+            .iter()
+            .filter_map(|k| {
+                let (ic, label, act, on) = match *k {
+                    "home" => (icon::HOME, "Home", Act::Go(Page::Home), matches!(page, Page::Home) && !subs_feed),
+                    // signed in, Subscriptions is the Home page's second tab
+                    "subs" => (icon::SUBS, "Subscriptions", Act::Go(if signed_in { Page::Home } else { Page::Subscriptions }), matches!(page, Page::Subscriptions) || subs_feed),
+                    "history" => (icon::HISTORY, "History", Act::Go(Page::History(String::new())), matches!(page, Page::History(_))),
+                    // signed in, Watch later is your YouTube playlist
+                    "later" => (icon::CLOCK, "Watch later", if signed_in { Act::Playlist("WL".into()) } else { Act::Go(Page::WatchLater) }, matches!(page, Page::WatchLater) || matches!(page, Page::Playlist(pl) if pl.id == "WL")),
+                    "liked" if signed_in => (icon::LIKE, "Liked videos", Act::Playlist("LL".into()), matches!(page, Page::Playlist(pl) if pl.id == "LL")),
+                    "playlists" if signed_in => (icon::LIST, "Playlists", Act::Go(Page::Playlists), matches!(page, Page::Playlists)),
+                    "downloads" => (icon::DOWNLOAD, "Downloads", Act::Go(Page::Downloads), matches!(page, Page::Downloads)),
+                    "settings" => (icon::SETTINGS, "Settings", Act::Go(Page::Settings), matches!(page, Page::Settings)),
+                    _ => return None,
+                };
+                Some((*k, ic, label, act, on))
+            })
+            .collect();
         let mut tab = None;
+        let drag_id = Id::new("nav-drag");
+        // (the row being dragged, where on it it was picked up)
+        let dragging: Option<(String, f32)> = ui.data(|d| d.get_temp(drag_id));
+        let mut moved: Option<(String, String)> = None;
         egui::ScrollArea::vertical().id_salt("side-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(6.0);
-            for (ic, label, target, on) in entries {
-                let home_tab = matches!(target, Page::Home | Page::Subscriptions).then(|| usize::from(matches!(target, Page::Subscriptions)));
-                // signed in, Watch later is your YouTube playlist; then your Liked videos
-                let target_act = match &target {
-                    Page::WatchLater if signed_in => Act::Playlist("WL".into()),
-                    Page::Subscriptions if signed_in => Act::Go(Page::Home),
-                    _ => Act::Go(target),
-                };
-                let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 40.0), Sense::click());
-                let row = rr.shrink2(vec2(12.0, 0.0));
-                if on || resp.hovered() {
-                    ui.painter().rect_filled(row, 10.0, if on { p.surface } else { p.hover });
+            let mut slots = vec![];
+            for (key, ic, label, act, on) in entries {
+                let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 40.0), Sense::click_and_drag());
+                let held = dragging.as_ref().is_some_and(|(k, _)| k == key);
+                // rows glide to their new places as the order changes
+                let y = ui.ctx().animate_value_with_time(Id::new(("nav-y", key)), rr.top(), 0.12);
+                let mut row = Rect::from_min_size(pos2(rr.left(), y), rr.size()).shrink2(vec2(12.0, 0.0));
+                if let (true, Some((_, grab)), Some(ptr)) = (held, &dragging, ui.ctx().pointer_interact_pos()) {
+                    row = Rect::from_min_size(pos2(row.left(), ptr.y - grab), row.size());
                 }
-                ui.painter().text(pos2(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, ic, icon_font(17.0), p.text);
-                ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, label, if on { bold(14.0) } else { font(14.0) }, p.text);
+                slots.push((key, rr, row, held, ic, label, on));
+                if resp.drag_started() {
+                    let grab = resp.interact_pointer_pos().map_or(20.0, |p| p.y - rr.top());
+                    ui.data_mut(|d| d.insert_temp(drag_id, (key.to_string(), grab)));
+                }
+                if resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
                 if resp.clicked() {
-                    if signed_in && home_tab.is_some() {
-                        tab = home_tab;
+                    if signed_in && matches!(key, "home" | "subs") {
+                        tab = Some(usize::from(key == "subs"));
                     }
-                    acts.push(target_act);
+                    acts.push(act);
                 }
-                if signed_in && label == "Watch later" {
-                    let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 40.0), Sense::click());
-                    let row = rr.shrink2(vec2(12.0, 0.0));
-                    let on = matches!(page, Page::Playlist(pl) if pl.id == "LL");
-                    if on || resp.hovered() {
-                        ui.painter().rect_filled(row, 10.0, if on { p.surface } else { p.hover });
-                    }
-                    ui.painter().text(pos2(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, icon::LIKE, icon_font(17.0), p.text);
-                    ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, "Liked videos", if on { bold(14.0) } else { font(14.0) }, p.text);
-                    if resp.clicked() {
-                        acts.push(Act::Playlist("LL".into()));
-                    }
-                    let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 40.0), Sense::click());
-                    let row = rr.shrink2(vec2(12.0, 0.0));
-                    let on = matches!(page, Page::Playlists);
-                    if on || resp.hovered() {
-                        ui.painter().rect_filled(row, 10.0, if on { p.surface } else { p.hover });
-                    }
-                    ui.painter().text(pos2(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, icon::LIST, icon_font(17.0), p.text);
-                    ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, "Playlists", if on { bold(14.0) } else { font(14.0) }, p.text);
-                    if resp.clicked() {
-                        acts.push(Act::Go(Page::Playlists));
-                    }
+            }
+            // the held row swaps places with the one it's dragged over
+            if let (Some((k, _)), Some(ptr)) = (&dragging, ui.ctx().pointer_interact_pos()) {
+                if let Some(over) = slots.iter().find(|s| s.0 != k && s.1.contains(pos2(s.1.center().x, ptr.y))) {
+                    moved = Some((k.clone(), over.0.to_string()));
                 }
+            }
+            let painter = ui.painter().clone();
+            // the held row last, over the others, with a shadow
+            slots.sort_by_key(|s| s.3);
+            for (_, rr, row, held, ic, label, on) in slots {
+                if held {
+                    painter.add(egui::epaint::RectShape::filled(row, 10.0, p.surface));
+                    painter.add(egui::Shape::rect_stroke(row, 10.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside));
+                } else if on || ui.rect_contains_pointer(rr) && dragging.is_none() {
+                    painter.rect_filled(row, 10.0, if on { p.surface } else { p.hover });
+                }
+                painter.text(pos2(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, ic, icon_font(17.0), p.text);
+                painter.text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, label, if on { bold(14.0) } else { font(14.0) }, p.text);
             }
             ui.add_space(8.0);
             ui.painter().hline(r.left() + 12.0..=r.right() - 12.0, ui.cursor().top(), Stroke::new(1.0, p.line));
@@ -477,6 +493,21 @@ impl App {
             }
             ui.add_space(20.0);
         });
+        if dragging.is_some() {
+            ui.ctx().request_repaint();
+            if !ui.input(|i| i.pointer.any_down()) {
+                ui.data_mut(|d| d.remove::<(String, f32)>(drag_id));
+                self.settings_dirty = true;
+            }
+        }
+        if let Some((from, to)) = moved {
+            let mut o: Vec<String> = order.iter().map(|k| k.to_string()).collect();
+            if let (Some(i), Some(j)) = (o.iter().position(|k| *k == from), o.iter().position(|k| *k == to)) {
+                let k = o.remove(i);
+                o.insert(j, k);
+            }
+            self.settings.nav_order = o;
+        }
         if let Some(t) = tab {
             self.home_tab = t;
         }
@@ -1848,6 +1879,12 @@ impl App {
                         }
                     });
                     ui.checkbox(&mut s.ambient, "Ambient mode: the video's colors glow around the player");
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Drag the sidebar's items to reorder them.").color(p.dim));
+                        if !s.nav_order.is_empty() && ui.button("Reset order").clicked() {
+                            s.nav_order.clear();
+                        }
+                    });
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Keyboard").font(bold(16.0)).color(p.text));
                     for (k, d) in [

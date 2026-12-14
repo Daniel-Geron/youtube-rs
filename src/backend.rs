@@ -54,7 +54,7 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
 /// For automated testing only: `YT_SCRIPT="secs:step;secs:step;..."` feeds input to the UI at
 /// those times (seconds after start), since synthetic clicks from another process don't reach
 /// an unfocused window. Steps: `c:x,y` click, `r:x,y` right click, `m:x,y` move, `w:dy` wheel
-/// (points), `k:Key` or `k:ctrl+Key` key press, `t:text` typing, `q` quit. Every step is
+/// (points), `d:x,y` / `u:x,y` press / let go (for drags), `k:Key` or `k:ctrl+Key` key press, `t:text` typing, `q` quit. Every step is
 /// written to `YT_SCRIPT_LOG` (if set) with the time it ran, to line screenshots up with.
 struct Script {
     start: Instant,
@@ -111,6 +111,12 @@ impl Script {
                         self.release = Some((p, b));
                     }
                     "m" => ev.push(Event::PointerMoved(xy())),
+                    // press and hold / let go (drags: `d`, then `m` steps, then `u`)
+                    "d" | "u" => {
+                        let p = xy();
+                        ev.push(Event::PointerMoved(p));
+                        ev.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: kind == "d", modifiers: Modifiers::NONE });
+                    }
                     "w" => ev.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, arg.parse().unwrap_or(0.0)),

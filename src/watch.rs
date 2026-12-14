@@ -1364,11 +1364,17 @@ impl App {
             return; // the pop-out window has the video
         }
         let Some(pl) = &mut self.player else { return };
-        let active = pl.snapshot(|s| !s.video_id.is_empty() && s.error.is_none());
+        let (active, size) = pl.snapshot(|s| (!s.video_id.is_empty() && s.error.is_none(), s.size));
         let Some(r) = rect.filter(|_| active) else {
             pl.place(None, vec![]);
             return;
         };
+        // full screen on a screen of another shape (a landscape video on a portrait screen,
+        // a short on a wide one): the bars glow with the video's colors (ambient mode)
+        let screen = r.width() as f64 / r.height().max(1.0) as f64;
+        let video = size.0 as f64 / size.1.max(1) as f64;
+        let fill = self.fullscreen && self.overlay_video && self.settings.ambient && size.0 > 0 && (video / screen - 1.0).abs() > 0.03;
+        pl.fill(fill.then_some(screen));
         ctx.memory(|m| {
             for l in m.areas().visible_layer_ids() {
                 // full screen's seek preview is drawn by mpv with the bars, no hole for it

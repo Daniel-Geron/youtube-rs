@@ -243,7 +243,10 @@ pub fn text_with_links(v: &Value) -> String {
         .filter_map(|r| {
             let start = r.get("startIndex")?.as_u64()? as usize;
             let len = r.get("length")?.as_u64()? as usize;
-            let url = find(r, "urlEndpoint")?.get("url")?.as_str()?;
+            let url = find(r, "urlEndpoint")
+                .and_then(|u| u.get("url"))
+                .or_else(|| find(r, "webCommandMetadata").and_then(|m| m.get("url")))?
+                .as_str()?;
             Some((start, len, real_url(url)?))
         })
         .filter(|(s, l, _)| s + l <= units.len())
@@ -257,9 +260,19 @@ pub fn text_with_links(v: &Value) -> String {
         }
         out.push_str(&String::from_utf16_lossy(&units[at..start]));
         let shown = String::from_utf16_lossy(&units[start..start + len]);
-        // only links that show (a shortened form of) an address; keep names like "@channel"
-        if shown.contains('.') && !shown.contains(' ') {
+        // links that show (a shortened form of) an address, and the social-link chips
+        // ("  / name  " next to a site icon, "  • Video  " for a video); keep names like "@channel"
+        let bare = shown.trim_matches(|c: char| c.is_whitespace());
+        if bare.contains('.') && !bare.contains(char::is_whitespace) {
             out.push_str(&url);
+        } else if bare.starts_with(['/', '•']) {
+            if shown.starts_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            out.push_str(&url);
+            if shown.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
         } else {
             out.push_str(&shown);
         }
@@ -1248,6 +1261,13 @@ mod tests {
         .unwrap();
         assert_eq!(text_with_links(&v), "More info: https://studio.blender.org/projects/big-buck-bunny/ and @Blender");
         assert_eq!(percent_decode("a%20b%E2%9C%93+c%zz"), "a b✓ c%zz");
+        let chips: Value = serde_json::from_str(
+            r#"{"content":"I stream!\u00a0\u00a0/\u00a0simpleflips\u00a0\u00a0\nVods:\u00a0\u00a0/\u00a0simpleclips\u00a0\u00a0","commandRuns":[
+            {"startIndex":9,"length":17,"onTap":{"innertubeCommand":{"commandMetadata":{"webCommandMetadata":{"url":"https://www.youtube.com/redirect?q=http%3A%2F%2Ftwitch.tv%2Fsimpleflips&v=x"}}}}},
+            {"startIndex":32,"length":17,"onTap":{"innertubeCommand":{"urlEndpoint":{"url":"https://www.youtube.com/simpleclips"}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(text_with_links(&chips), "I stream! http://twitch.tv/simpleflips \nVods: https://www.youtube.com/simpleclips ");
     }
 
     #[test]

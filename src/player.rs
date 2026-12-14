@@ -73,6 +73,8 @@ pub struct State {
     pub relooked: bool,
     /// captions to add once the file is loaded (fast path)
     pub pending_subs: Vec<(String, String, String, bool)>,
+    /// all of them (to add again when the watchdog reopens the file)
+    all_subs: Vec<(String, String, String, bool)>,
     pub want_subs: bool,
     /// chapters from the description, when the stream has none
     pub desc_chapters: Vec<Chapter>,
@@ -82,7 +84,17 @@ pub struct State {
     pub file_started: bool,
     /// how long the last video took from `load` to its first frame
     pub startup: Option<Duration>,
+    /// a seek mpv is still doing (since when): one at a time, or quick seeks pile up in mpv
+    /// and finish out of order (jumping back to an old spot, audio and video far apart)
+    seeking: Option<Instant>,
+    /// where to seek once the current seek is done (the latest asked for meanwhile)
+    seek_next: Option<f64>,
+    /// where the seek in progress goes
+    seek_sent: f64,
 }
+
+/// How long a seek may take before we stop waiting for mpv to say it's done.
+const SEEK_WAIT: Duration = Duration::from_secs(4);
 
 pub struct Player {
     child: Option<Child>,
@@ -101,6 +113,9 @@ pub struct Player {
     /// the pictures shown over the video (full screen's bars): per overlay, what's shown
     /// (a hash of place + pixels) and how many times its file was written
     overlays: [(Option<u64>, u32); 3],
+    /// full screen on a screen of another shape: the screen's aspect ratio the video is
+    /// padded out to, with its blurred colors in the bars (see `fill`)
+    filled: Option<f64>,
 }
 
 unsafe impl Send for Player {}
@@ -192,6 +207,7 @@ impl Player {
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
             overlays: [(None, 0); 3],
+            filled: None,
         }
     }
 
@@ -215,6 +231,7 @@ impl Player {
 
     fn start(&mut self, opts: &Options, wake: Wake) -> Result<(), String> {
         self.wake = Some(wake.clone());
+        self.filled = None;
         let mpv = crate::tools::mpv().ok_or("mpv isn't installed (winget install shinchiro.mpv).")?;
         let pipe = format!(r"\\.\pipe\youtube-rs-{}", std::process::id());
         let mut cmd = Command::new(mpv);
@@ -277,6 +294,9 @@ impl Player {
                 // the app shows its own (media.rs): mpv's say "mpv.exe" and the stream's URL
                 "--media-controls=no",
             ])
+            // tracing on a PC without a sound device (the test VM): keep audio going on a
+            // silent output, so audio/video sync can still be seen in seek.log
+            .args(std::env::var_os("YT_TRACE").map(|_| "--ao=wasapi,null"))
             .arg(format!("--hwdec={}", if opts.hwdec { "auto-safe" } else { "no" }))
             .arg(format!("--volume={}", opts.volume))
             .arg(format!("--speed={}", opts.speed))
@@ -323,6 +343,11 @@ impl Player {
                 return;
             };
             std::thread::spawn(move || writer(control, rx));
+            // its own connection: it asks mpv even when mpv is silent (a frozen picture)
+            if let Some(watch) = open_pipe(&pipe) {
+                let (state, tx) = (state.clone(), tx.clone());
+                std::thread::spawn(move || watchdog(watch, state, tx));
+            }
             reader(events, state, tx, wake);
         });
         self.started = true;
@@ -370,6 +395,32 @@ impl Player {
 
     pub fn set(&self, prop: &str, v: Value) {
         self.command(json!(["set_property", prop, v]));
+    }
+
+    /// Fills the black bars around the video with its own colors, blurred and dimmed (full
+    /// screen, when the screen's shape isn't the video's): `aspect` is the screen's, or None
+    /// for plain black bars. A shader pads the picture out to that shape, so mpv fills the
+    /// whole window with it.
+    pub fn fill(&mut self, aspect: Option<f64>) {
+        let aspect = aspect.map(|a| (a * 10000.0).round() / 10000.0);
+        if aspect == self.filled || !self.started {
+            return;
+        }
+        self.filled = aspect;
+        match aspect {
+            Some(a) => {
+                let path = crate::store::cache_dir().join(format!("fill-{a:.4}.glsl"));
+                if std::fs::write(&path, fill_shader(a)).is_err() {
+                    return;
+                }
+                self.command(json!(["change-list", "glsl-shaders", "set", path.to_string_lossy()]));
+                self.set("video-aspect-override", json!(a));
+            }
+            None => {
+                self.command(json!(["change-list", "glsl-shaders", "clr", ""]));
+                self.set("video-aspect-override", json!(-1));
+            }
+        }
     }
 
     pub fn osd(&self, text: &str) {
@@ -512,11 +563,20 @@ impl Player {
         if self.rewind_live(t) {
             return;
         }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.time = t;
-            st.eof = false;
+        let mut st = self.state.lock().unwrap();
+        st.time = t;
+        st.eof = false;
+        if st.seeking.is_some_and(|at| at.elapsed() < SEEK_WAIT) {
+            // still busy with the last one: go there once it's done
+            seek_trace(&format!("seek {t:.2} (queued)"));
+            st.seek_next = Some(t);
+            return;
         }
+        st.seeking = Some(Instant::now());
+        st.seek_next = None;
+        st.seek_sent = t;
+        drop(st);
+        seek_trace(&format!("seek {t:.2}"));
         self.command(json!(["seek", t, "absolute+exact"]));
     }
 
@@ -677,6 +737,7 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
                     // the recording earlier) would leave it waiting on a black picture forever
                     send(json!(["set_property", "start", "none"]));
                 }
+                st.all_subs = c.subs.clone();
                 st.pending_subs = c.subs;
                 send(json!(["set_property", "user-agent", c.user_agent]));
                 send(json!(["set_property", "audio-files", c.audio.into_iter().collect::<Vec<_>>()]));
@@ -765,7 +826,8 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
     for (i, p) in OBSERVE.iter().enumerate() {
         let _ = out.write_all((json!({ "command": ["observe_property", i + 1, p] }).to_string() + "\n").as_bytes());
     }
-    let _ = out.write_all((json!({ "command": ["request_log_messages", "error"] }).to_string() + "\n").as_bytes());
+    let level = if std::env::var_os("YT_TRACE").is_some() { "warn" } else { "error" };
+    let _ = out.write_all((json!({ "command": ["request_log_messages", level] }).to_string() + "\n").as_bytes());
     let input = BufReader::new(pipe);
     let mut last_tick = -1i64;
     let mut prev_time = -1.0f64;
@@ -783,11 +845,22 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                 match v.get("name").and_then(Value::as_str).unwrap_or("") {
                     "time-pos" => {
                         if let Some(t) = f {
-                            st.time = t;
+                            if (t - prev_time).abs() > 1.0 {
+                                seek_trace(&format!("time {prev_time:.2} -> {t:.2}"));
+                            }
+                            // mid-seek, mpv still reports where it was (or an older target):
+                            // keep showing where we're going, so the seek bar doesn't jump back
+                            // and a quick second seek adds to the right place
+                            let busy = st.seeking.is_some_and(|at| at.elapsed() < SEEK_WAIT);
+                            if !busy {
+                                st.time = t;
+                            }
                             if st.loading && st.file_started && t > 0.0 {
                                 started(&mut st);
                             }
-                            sponsorblock(&mut st, prev_time, t, &cmd);
+                            if !busy {
+                                sponsorblock(&mut st, prev_time, t, &cmd);
+                            }
                             prev_time = t;
                             // the UI only needs a few frames a second for the clock and seek bar
                             let tick = (t * 2.0) as i64;
@@ -808,7 +881,10 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                         }
                         st.eof = b;
                     }
-                    "paused-for-cache" => st.buffering = b,
+                    "paused-for-cache" => {
+                        seek_trace(&format!("buffering {b} at {:.2}", st.time));
+                        st.buffering = b;
+                    }
                     "demuxer-cache-time" => {
                         st.cache_end = f.unwrap_or(0.0);
                         repaint = false;
@@ -840,12 +916,23 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                 }
             }
             "file-loaded" => {
+                st.seeking = None;
+                st.seek_next = None;
                 st.error = None;
                 st.skipped.clear();
                 prev_time = -1.0;
             }
             "start-file" => st.file_started = true,
             "playback-restart" => {
+                seek_trace(&format!("restart at {:.2}", st.time));
+                if let Some(t) = st.seek_next.take().filter(|t| (t - st.seek_sent).abs() > 0.05) {
+                    st.seek_sent = t;
+                    seek_trace(&format!("seek {t:.2} (from queue)"));
+                    st.seeking = Some(Instant::now());
+                    let _ = cmd.send(json!(["seek", t, "absolute+exact"]));
+                } else {
+                    st.seeking = None;
+                }
                 if st.loading && st.file_started {
                     started(&mut st);
                 }
@@ -881,6 +968,11 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
             }
             "log-message" => {
                 let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let level = v.get("level").and_then(Value::as_str).unwrap_or("");
+                seek_trace(&format!("mpv {level} {}: {text}", v.get("prefix").and_then(Value::as_str).unwrap_or("")));
+                if level != "error" && level != "fatal" {
+                    continue;
+                }
                 // the stream server refused part of a direct stream mid-video (mpv would play
                 // on with that track ended: frozen picture, or silence): look the streams up
                 // again and continue from here, once
@@ -905,6 +997,102 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
         if repaint {
             wake();
         }
+    }
+}
+
+/// Puts playback right when seeking left it broken. After seeking around, the MP4 reader of
+/// mpv's FFmpeg can hand over the wrong part of a stream (it knows some later fragments from
+/// earlier seeks and skips the ones in between): the picture runs far ahead of the sound, or
+/// freezes for good, or playback jumps to an old spot. Seeking again lands in the same bad
+/// cache, so the file is opened again at the right time instead (half a second of loading).
+/// Also gives up on seeks mpv never reports done (and makes the one asked for meanwhile).
+fn watchdog(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>) {
+    let Ok(mut out) = pipe.try_clone() else { return };
+    let mut input = BufReader::new(pipe);
+    // a request and its reply (`None`: mpv is gone)
+    let mut ask = |c: Value| -> Option<Value> {
+        out.write_all((json!({ "command": c, "request_id": 1 }).to_string() + "\n").as_bytes()).ok()?;
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            if input.read_line(&mut buf).ok()? == 0 {
+                return None;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+                if v.get("request_id").and_then(Value::as_u64) == Some(1) {
+                    return Some(v.get("data").cloned().unwrap_or(Value::Null));
+                }
+            }
+        }
+    };
+    if ask(json!(["disable_event", "all"])).is_none() {
+        return;
+    }
+    let mut last_log = Instant::now();
+    // checks in a row that found sound and picture apart; where playback last stood still and
+    // since when; when we last put it right
+    let mut apart = 0u32;
+    let mut still = (f64::NAN, Instant::now());
+    let mut fixed: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let Some(a) = ask(json!(["get_property", "avsync"])) else { return };
+        let a = a.as_f64();
+        let reopen_at = {
+            let mut st = state.lock().unwrap();
+            if let Some(a) = a.filter(|a| a.abs() > 0.1 || last_log.elapsed() > Duration::from_secs(5)) {
+                seek_trace(&format!("avsync {a:.3} at {:.2}", st.time));
+                last_log = Instant::now();
+            }
+            if st.seeking.is_some_and(|at| at.elapsed() >= SEEK_WAIT) {
+                st.seeking = None;
+                if let Some(t) = st.seek_next.take() {
+                    seek_trace(&format!("seek {t:.2} (from queue, after waiting)"));
+                    st.seeking = Some(Instant::now());
+                    st.seek_sent = t;
+                    let _ = cmd.send(json!(["seek", t, "absolute+exact"]));
+                }
+            }
+            // (a live stream at its live edge has no seeking to break)
+            let playing = !st.paused && !st.buffering && !st.loading && !st.eof && st.seeking.is_none() && !(st.live && !st.from_start);
+            apart = if playing && a.is_some_and(|a| a.abs() > 1.0) { apart + 1 } else { 0 };
+            if !playing || st.time != still.0 {
+                still = (st.time, Instant::now());
+            }
+            let frozen = still.1.elapsed() > Duration::from_millis(2500);
+            ((apart >= 2 || frozen) && fixed.is_none_or(|f| f.elapsed() > Duration::from_secs(8))).then(|| {
+                // the stream that ran ahead is the wrong one: go to where the other one is
+                let t = (st.time + a.unwrap_or(0.0).min(0.0)).max(0.0);
+                seek_trace(&format!("reopen at {t:.2} ({})", if frozen { "frozen".to_string() } else { format!("{:.2} s apart", a.unwrap_or(0.0)) }));
+                t
+            })
+        };
+        let Some(t) = reopen_at else { continue };
+        fixed = Some(Instant::now());
+        apart = 0;
+        still = (f64::NAN, Instant::now());
+        let Some(path) = ask(json!(["get_property", "path"])) else { return };
+        let Some(path) = path.as_str().filter(|p| !p.is_empty()) else { continue };
+        let mut st = state.lock().unwrap();
+        st.time = t;
+        // (until it plays again: not frozen meanwhile)
+        st.loading = true;
+        // the captions were added to the old file: add them again (as they're set now)
+        st.pending_subs = st.all_subs.clone();
+        st.want_subs = st.subs_on;
+        let _ = cmd.send(json!(["set_property", "start", format!("{t:.2}")]));
+        let _ = cmd.send(json!(["loadfile", path, "replace"]));
+    }
+}
+
+/// With YT_TRACE, what seeking did (in the cache folder's seek.log), to find seek bugs.
+fn seek_trace(line: &str) {
+    use std::sync::OnceLock;
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    let Some(start) = START.get_or_init(|| std::env::var_os("YT_TRACE").map(|_| Instant::now())) else { return };
+    let path = crate::store::cache_dir().join("seek.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{:8.3} {line}", start.elapsed().as_secs_f64());
     }
 }
 
@@ -953,8 +1141,10 @@ fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
             continue;
         }
         let inside = t >= seg.start && t < seg.end - 0.25;
+        // played into it (time-pos moves a frame at a time), not a jump there
+        let played_in = prev < seg.start + 1.0 && (0.0..1.5).contains(&(t - prev));
         match seg.action.as_str() {
-            "skip" if inside && !st.skipped.contains(&i) && (prev < seg.start + 1.0) => {
+            "skip" if inside && !st.skipped.contains(&i) && played_in => {
                 skip_to = Some((i, seg.clone()));
             }
             "mute" if t >= seg.start && t < seg.end => in_mute = true,
@@ -963,6 +1153,9 @@ fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
     }
     if let Some((i, seg)) = skip_to {
         st.skipped.push(i);
+        seek_trace(&format!("sponsorblock skip {prev:.2}/{t:.2} -> {:.2}", seg.end));
+        st.seeking = Some(Instant::now());
+        st.seek_sent = seg.end;
         let _ = cmd.send(json!(["seek", seg.end, "absolute"]));
         let _ = cmd.send(json!(["show-text", format!("Skipped {}", seg.category.short()), 1600]));
         st.last_skip = Some(Skip { seg, at: Instant::now() });
@@ -975,4 +1168,83 @@ fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
         st.sb_muted = false;
         let _ = cmd.send(json!(["set_property", "mute", false]));
     }
+}
+
+/// The shader behind [`Player::fill`]: shrinks the picture to a few dozen pixels, blurs
+/// that, and pads the picture out to the screen's aspect ratio `a` with it (zoomed to cover,
+/// dimmed toward the screen's edges). The picture itself keeps its pixels as they are.
+fn fill_shader(a: f64) -> String {
+    let wide = format!("MAIN.w MAIN.h {a} * >");
+    let shader = r#"//!HOOK MAIN
+//!BIND HOOKED
+//!SAVE YTFILL_A
+//!WIDTH 64
+//!HEIGHT 64 MAIN.h * MAIN.w /
+//!DESC youtube-rs fill: shrink
+vec4 hook() {
+    vec2 step = vec2(1.0 / 64.0) * vec2(1.0, HOOKED_size.x / HOOKED_size.y) / 6.0;
+    vec4 c = vec4(0.0);
+    for (int y = 0; y < 6; y++)
+        for (int x = 0; x < 6; x++)
+            c += HOOKED_tex(HOOKED_pos + (vec2(float(x), float(y)) - 2.5) * step);
+    return c / 36.0;
+}
+
+//!HOOK MAIN
+//!BIND YTFILL_A
+//!SAVE YTFILL_B
+//!WIDTH YTFILL_A.w
+//!HEIGHT YTFILL_A.h
+//!DESC youtube-rs fill: blur across
+vec4 hook() {
+    vec4 c = vec4(0.0);
+    float t = 0.0;
+    for (int i = -10; i <= 10; i++) {
+        float w = exp(-float(i * i) / 40.0);
+        c += w * YTFILL_A_tex(YTFILL_A_pos + vec2(float(i), 0.0) * YTFILL_A_pt);
+        t += w;
+    }
+    return c / t;
+}
+
+//!HOOK MAIN
+//!BIND YTFILL_B
+//!SAVE YTFILL_C
+//!WIDTH YTFILL_B.w
+//!HEIGHT YTFILL_B.h
+//!DESC youtube-rs fill: blur down
+vec4 hook() {
+    vec4 c = vec4(0.0);
+    float t = 0.0;
+    for (int i = -10; i <= 10; i++) {
+        float w = exp(-float(i * i) / 40.0);
+        c += w * YTFILL_B_tex(YTFILL_B_pos + vec2(0.0, float(i)) * YTFILL_B_pt);
+        t += w;
+    }
+    return c / t;
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!BIND YTFILL_C
+//!WIDTH MAIN.w @WIDE * MAIN.h @A * 1 @WIDE - * +
+//!HEIGHT MAIN.w @A / @WIDE * MAIN.h 1 @WIDE - * +
+//!DESC youtube-rs fill: pad
+vec4 hook() {
+    float v = HOOKED_size.x / HOOKED_size.y;
+    float a = @A;
+    // the picture's share of the padded frame, and the blurred copy's (zoomed to cover it)
+    vec2 f = v > a ? vec2(1.0, a / v) : vec2(v / a, 1.0);
+    vec2 cover = v > a ? vec2(a / v, 1.0) : vec2(1.0, v / a);
+    vec2 q = (HOOKED_pos - 0.5) / f + 0.5;
+    if (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0)
+        return HOOKED_tex((floor(q * HOOKED_size) + 0.5) * HOOKED_pt);
+    vec3 c = YTFILL_C_tex((HOOKED_pos - 0.5) * cover + 0.5).rgb;
+    // brightest against the picture, darker toward the screen's edges
+    vec2 out_ = max(abs(q - 0.5) - 0.5, 0.0) * f;
+    float far = max(out_.x / max(0.5 - f.x * 0.5, 0.001), out_.y / max(0.5 - f.y * 0.5, 0.001));
+    return vec4(c * mix(0.62, 0.3, clamp(far, 0.0, 1.0)), 1.0);
+}
+"#;
+    shader.replace("@WIDE", &wide).replace("@A", &format!("{a}"))
 }
