@@ -25,6 +25,9 @@
   <img src="docs/readme/feature-cards.jpg" alt="Ambient mode, the SponsorBlock settings, dislike counts and seek bar segments, the pop-out player, the subscription feed, and the uBlock and DeArrow settings" width="100%">
 </p>
 <p align="center">
+  <img src="docs/readme/memory.jpg" alt="Memory use on the same channel page: youtube-rs 23 MB, Microsoft Edge with one tab 211 MB. Playing a video, youtube-rs and its video player use 102 MB together." width="100%">
+</p>
+<p align="center">
   <img src="docs/readme/themes.jpg" alt="The subscription feed in the light and dark themes" width="100%">
 </p>
 
@@ -33,7 +36,7 @@
 Sign in and it's *your* YouTube: your recommendations, subscriptions, likes, Watch later and history.
 
 - **Fast:** videos start in about half a second, and usually instantly, because the next video and the one under your mouse are loaded ahead of time.
-- **Light:** one ~12 MB exe using about **15–25 MB of memory**, plus 40–60 MB for [mpv](https://mpv.io) while a video is open. Playing 1080p takes about 4 % of one CPU core.
+- **Light:** one ~12 MB exe using about **20–55 MB of memory**, plus 40–80 MB for [mpv](https://mpv.io) while a video is open. Playing 1080p takes about 4 % of one CPU core.
 
 > **Unofficial client.** Not affiliated with YouTube or Google. Downloading may be against YouTube's terms; keep it to personal use.
 
