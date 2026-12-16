@@ -485,7 +485,11 @@ impl App {
         }
         if resp.drag_stopped() || resp.clicked() {
             if let Some(t) = drag_t {
-                acts.push(Act::Seek(t));
+                if st.eof {
+                    acts.push(Act::Seek(t)); // mpv pauses at the end: play on from there
+                } else if let Some(pl) = &self.player {
+                    pl.seek_to(t); // a paused video stays paused
+                }
             }
         }
     }
