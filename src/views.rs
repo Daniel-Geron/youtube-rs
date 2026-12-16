@@ -739,28 +739,32 @@ impl App {
         let tx = th.right() + if compact { 10.0 } else { 16.0 };
         let tw = (r.right() - tx - if extra.is_some() { 40.0 } else { 6.0 }).max(40.0);
         let title = self.title_of(v).into_owned();
+        // (asked for only when in sight)
+        let channel = if ui.is_rect_visible(r) { self.channel_of(v) } else { v.channel.clone() };
         let g = bidi::galley(ui.painter(), &title, bold(if compact { 14.0 } else { 17.0 }), p.text, tw, 2);
         let gh = g.size().y;
         ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top()), g, p.text);
         let mut y = r.top() + gh + 4.0;
         let small = font(if compact { 12.5 } else { 13.0 });
         if compact {
-            line_at(ui, pos2(tx, y), &v.channel, small.clone(), p.dim, tw);
-            y += 18.0;
+            if !channel.is_empty() {
+                line_at(ui, pos2(tx, y), &channel, small.clone(), p.dim, tw);
+                y += 18.0;
+            }
             ui.painter().text(pos2(tx, y), Align2::LEFT_TOP, self.meta_line(v), small, p.dim);
         } else {
             ui.painter().text(pos2(tx, y), Align2::LEFT_TOP, self.meta_line(v), small.clone(), p.dim);
             y += 26.0;
-            if !v.channel.is_empty() {
+            if !channel.is_empty() {
                 let avatar = self.sub_avatar(&v.channel_id).or_else(|| (!v.avatar.is_empty()).then(|| v.avatar.clone()));
                 let mut cx = tx;
                 if let Some(a) = avatar {
-                    self.avatar(ui, Rect::from_min_size(pos2(tx, y - 2.0), vec2(24.0, 24.0)), &a, &v.channel);
+                    self.avatar(ui, Rect::from_min_size(pos2(tx, y - 2.0), vec2(24.0, 24.0)), &a, &channel);
                     cx += 32.0;
                 }
-                let cr = Rect::from_min_size(pos2(cx, y + 2.0), bidi::galley(ui.painter(), &v.channel, small.clone(), p.dim, tw, 1).size());
+                let cr = Rect::from_min_size(pos2(cx, y + 2.0), bidi::galley(ui.painter(), &channel, small.clone(), p.dim, tw, 1).size());
                 let chr = ui.interact(cr, Id::new(("row-ch", &v.id, r.top() as i32)), Sense::click());
-                line_at(ui, cr.min, &v.channel, small, if chr.hovered() { p.text } else { p.dim }, tw);
+                line_at(ui, cr.min, &channel, small, if chr.hovered() { p.text } else { p.dim }, tw);
                 if chr.clicked() && !v.channel_id.is_empty() {
                     acts.push(Act::Channel(v.channel_id.clone()));
                 }
@@ -850,7 +854,7 @@ impl App {
         let n_shorts = (((avail + gap) / (150.0 + gap)).floor() as usize).clamp(2, 8).min(shorts.len());
         let short_w = (avail - gap * (n_shorts as f32 - 1.0)) / n_shorts.max(1) as f32;
         let shelf_after = rows.min(2);
-        let shelf_h = if n_shorts == 0 { 0.0 } else { 56.0 + short_w * 16.0 / 9.0 + 84.0 };
+        let shelf_h = if n_shorts == 0 { 0.0 } else { 56.0 + short_w * 16.0 / 9.0 + 102.0 };
         let mut near_end = false;
         egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
             let top = ui.cursor().top();
@@ -919,8 +923,8 @@ impl App {
         near_end
     }
 
-    /// A tall Shorts card: the vertical thumbnail, title and views.
-    fn short_card(&mut self, ui: &mut Ui, r: Rect, v: &Video, acts: &mut Vec<Act>) {
+    /// A tall Shorts card: the vertical thumbnail, title, channel and views.
+    pub fn short_card(&mut self, ui: &mut Ui, r: Rect, v: &Video, acts: &mut Vec<Act>) {
         let p = self.pal;
         let resp = ui.interact(r, Id::new(("short", &v.id)), Sense::click());
         let th = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 16.0 / 9.0));
@@ -945,10 +949,16 @@ impl App {
             }
         }
         let title = self.title_of(v).into_owned();
-        let g = bidi::galley(ui.painter(), &title, bold(14.5), p.text, r.width() - 4.0, 2);
+        let g = bidi::galley(ui.painter(), &title, bold(if r.width() < 140.0 { 13.0 } else { 14.5 }), p.text, r.width() - 4.0, 2);
         let gh = g.size().y;
         ui.painter().galley(pos2(bidi::draw_x(&g, r.left(), r.right()), th.bottom() + 10.0), g, p.text);
-        ui.painter().text(pos2(r.left(), th.bottom() + 14.0 + gh), Align2::LEFT_TOP, &v.views, font(13.0), p.dim);
+        let mut y = th.bottom() + 14.0 + gh;
+        let channel = self.channel_of(v);
+        if !channel.is_empty() {
+            line_at(ui, pos2(r.left(), y), &channel, font(13.0), p.dim, r.width() - 4.0);
+            y += 18.0;
+        }
+        line_at(ui, pos2(r.left(), y), &v.views, font(13.0), p.dim, r.width() - 4.0);
         if resp.clicked() {
             acts.push(Act::Play(v.clone(), None, None));
         }

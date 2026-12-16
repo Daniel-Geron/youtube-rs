@@ -141,6 +141,7 @@ pub enum Msg {
     Channel(u64, Result<Channel, String>),
     Playlist(u64, Result<Playlist, String>),
     Branding(String, Branding),
+    ShortChannel(String, Option<String>),
     Suggest(String, Vec<String>),
     OpenChannel(Result<String, String>),
     Feed(FeedEvent),
@@ -245,6 +246,8 @@ pub struct App {
     pub now: Option<Now>,
     pub fullscreen: bool,
     pub brand: HashMap<String, Option<Branding>>,
+    /// channel names of Shorts that came without one (`None`: asked for, or not known)
+    short_channels: HashMap<String, Option<String>>,
     pub downloads: Vec<DlJob>,
     pub toast: Option<(String, Instant)>,
     pub mouse_moved: Instant,
@@ -362,6 +365,7 @@ impl App {
             now: None,
             fullscreen: false,
             brand: HashMap::new(),
+            short_channels: HashMap::new(),
             downloads: vec![],
             toast: None,
             mouse_moved: Instant::now(),
@@ -518,6 +522,25 @@ impl App {
             }
         }
         v.thumb_url()
+    }
+
+    /// The video's channel name. YouTube lists Shorts without it, so theirs is looked up (once,
+    /// when first shown).
+    pub fn channel_of(&mut self, v: &Video) -> String {
+        if !v.channel.is_empty() || !v.short {
+            return v.channel.clone();
+        }
+        if let Some(known) = self.short_channels.get(&v.id) {
+            return known.clone().unwrap_or_default();
+        }
+        self.short_channels.insert(v.id.clone(), None);
+        let (id, tx, wake) = (v.id.clone(), self.tx.clone(), self.wake.clone());
+        self.pool.push(move || {
+            let name = yt::channel_name(&id);
+            let _ = tx.send(Msg::ShortChannel(id, name));
+            wake();
+        });
+        String::new()
     }
 
     fn brand_of(&mut self, id: &str) -> Option<Option<&Branding>> {
@@ -1639,6 +1662,9 @@ impl App {
                         Err(e) => c.error = Some(e),
                     }
                 }
+            }
+            Msg::ShortChannel(id, name) => {
+                self.short_channels.insert(id, name);
             }
             Msg::Branding(id, b) => {
                 self.brand.insert(id, Some(b));

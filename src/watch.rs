@@ -1195,7 +1195,17 @@ impl App {
         }
         let items: Vec<Item> = w.related.items.iter().filter(|i| self.show_item(i)).cloned().collect();
         let thumb_w = if wide { 220.0 } else { 168.0 };
-        for it in &items {
+        // Shorts go on a shelf of their own where the first one was, as on YouTube: in the
+        // list they'd push the videos out of sight
+        let is_short = |i: &Item| matches!(i, Item::Video(v) if v.short);
+        let shelf_at = items.iter().position(is_short);
+        let (shorts, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(is_short);
+        let shorts: Vec<Video> = shorts.into_iter().filter_map(|i| if let Item::Video(v) = i { Some(v) } else { None }).collect();
+        for n in 0..=items.len() {
+            if shelf_at == Some(n) {
+                self.shorts_shelf(ui, &shorts, &cur, acts);
+            }
+            let Some(it) = items.get(n) else { break };
             match it {
                 Item::Video(v) => {
                     self.video_row(ui, v, thumb_w, acts, None);
@@ -1235,6 +1245,42 @@ impl App {
             }
         }
         ui.add_space(20.0);
+    }
+
+    /// One row of Shorts between the related videos, with the rest a click away.
+    fn shorts_shelf(&mut self, ui: &mut Ui, shorts: &[Video], playing: &str, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let (w, gap) = (ui.available_width(), 10.0);
+        let cols = (((w + gap) / (120.0 + gap)).floor() as usize).clamp(2, 8);
+        let card = vec2((w - gap * (cols as f32 - 1.0)) / cols as f32, 0.0);
+        let card = vec2(card.x, card.x * 16.0 / 9.0 + 90.0);
+        let id = Id::new(("shorts-open", playing));
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(icon::SHORTS).font(icon_font(17.0)).color(p.accent));
+            ui.label(egui::RichText::new("Shorts").font(bold(16.0)).color(p.text));
+            if shorts.len() > cols {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(if open { "Show less" } else { "Show more" }).clicked() {
+                        open = !open;
+                        ui.data_mut(|d| d.insert_temp(id, open));
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        let shown = if open { shorts } else { &shorts[..shorts.len().min(cols)] };
+        for row in shown.chunks(cols) {
+            let (r, _) = ui.allocate_exact_size(vec2(w, card.y), Sense::hover());
+            if ui.is_rect_visible(r) {
+                for (i, v) in row.iter().enumerate() {
+                    self.short_card(ui, Rect::from_min_size(r.min + vec2(i as f32 * (card.x + gap), 0.0), card), v, acts);
+                }
+            }
+            ui.add_space(8.0);
+        }
+        ui.add_space(8.0);
     }
 
     // ------------------------------------------------------------------ mini player / full screen

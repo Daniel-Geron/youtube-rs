@@ -523,10 +523,22 @@ fn shorts_lockup(r: &Value) -> Option<Video> {
     Some(Video {
         id,
         title: ov.and_then(|o| o.get("primaryText")).map(text).unwrap_or_default(),
-        views: ov.and_then(|o| o.get("secondaryText")).map(text).unwrap_or_default(),
+        // (some shelves leave the views out, except in the text for screen readers:
+        // "title, 47 thousand views, 14 hours ago - play Short")
+        views: ov.and_then(|o| o.get("secondaryText")).map(text).filter(|t| !t.is_empty()).unwrap_or_else(|| {
+            let said = s(r, "accessibilityText");
+            said.rsplit(", ").map(|p| p.split(" - ").next().unwrap_or(p)).find(|p| p.ends_with(" views")).unwrap_or("").replace(" thousand", "K").replace(" million", "M").replace(" billion", "B")
+        }),
         short: true,
         ..Default::default()
     })
+}
+
+/// The name of a video's channel, for Shorts: YouTube's lists of those don't say whose they are.
+pub fn channel_name(id: &str) -> Option<String> {
+    let body = get_text(&format!("https://www.youtube.com/oembed?format=json&url={}", enc(&watch_url(id)))).ok()?;
+    let v: Value = serde_json::from_str(&body).ok()?;
+    Some(s(&v, "author_name")).filter(|n| !n.is_empty())
 }
 
 fn reel_item(r: &Value) -> Option<Video> {
@@ -768,6 +780,11 @@ pub fn watch(id: &str, playlist: Option<&str>) -> Result<Watch, String> {
     if let Some(sec) = results.get("secondaryResults") {
         collect(sec, &mut w.related);
         dedupe(&mut w.related);
+    }
+    // testing only: YT_TEST_RELATED=query shows that search's results as the related videos
+    if let Ok(q) = std::env::var("YT_TEST_RELATED") {
+        w.related = search(&q, SearchFilter::All)?;
+        w.related.cont = None;
     }
     // signed in: your like and subscription (kept in "entities" next to the page)
     let mut statuses = vec![];
@@ -1241,6 +1258,16 @@ mod tests {
         assert!(!is_youtube_url("https://www.youtube.com@evil.example/x"));
         assert!(!is_youtube_url("https://www.youtube.com:443@evil.example/x"));
         assert!(!is_youtube_url("https://evil.example\\.youtube.com/x"));
+    }
+
+    #[test]
+    fn shorts_say_their_views() {
+        let short = |overlay: Value| {
+            let r = json!({ "entityId": "shorts-shelf-item-abcdefghijk", "overlayMetadata": overlay, "accessibilityText": "Cats, dogs, 47 thousand views, 14 hours ago - play Short" });
+            shorts_lockup(&r).unwrap()
+        };
+        assert_eq!(short(json!({ "primaryText": { "content": "Cats, dogs" } })).views, "47K views");
+        assert_eq!(short(json!({ "secondaryText": { "content": "47K views" } })).views, "47K views");
     }
 
     #[test]
