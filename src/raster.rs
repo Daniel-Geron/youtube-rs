@@ -1,4 +1,4 @@
-﻿//! A tiny CPU rasterizer for egui meshes.
+//! A tiny CPU rasterizer for egui meshes.
 //!
 //! egui already anti-aliases by "feathering" (thin translucent triangles along edges), so a
 //! plain point-sampled triangle filler with premultiplied-alpha blending gives the same result
@@ -103,6 +103,7 @@ fn modulate(t: [u8; 4], c: [u8; 4]) -> [u8; 4] {
     [mul(t[0], c[0]), mul(t[1], c[1]), mul(t[2], c[2]), mul(t[3], c[3])]
 }
 
+#[allow(dead_code)]
 pub fn clear(target: &mut Target, rgb: u32) {
     target.buf.fill(rgb);
 }
@@ -113,10 +114,6 @@ struct Prep<'a> {
     indices: &'a [u32],
     tex: &'a Texture,
     clip: [usize; 4],
-}
-
-pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32) {
-    paint_bands(target, textures, prims, ppp, [0.0, 0.0], true);
 }
 
 /// Paints the part of the frame at `origin` (pixels) into `target` (which is that part's size).
@@ -426,7 +423,7 @@ mod tests {
         let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: clip, shape, transform_after_tessellation: Default::default() }]);
         let mut buf = vec![0u32; 400];
         let mut target = Target { buf: &mut buf, w: 20, h: 20 };
-        paint(&mut target, &tex, &prims, 1.0);
+        paint_region(&mut target, &tex, &prims, 1.0, [0.0, 0.0]);
         buf
     }
 

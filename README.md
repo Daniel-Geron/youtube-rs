@@ -85,7 +85,7 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 
 ## Your account
 
-Go to **Settings → Your YouTube account → Sign in with Firefox** (or Chrome / Edge / Brave). This copies your YouTube cookies from that browser, so there's no password to type. Firefox works best, because Chromium browsers encrypt their cookies.
+Go to **Settings → Your YouTube account → Sign in with Firefox** (or Chrome / Edge / Brave). With Firefox, this copies the YouTube cookies you already have there. Chrome, Edge and Brave don't let other apps read their cookies, so they open a window where you sign in once.
 
 - Home, Up next and related videos are personal to you.
 - Likes, subscriptions and Watch later change your real account.
@@ -97,7 +97,7 @@ The cookies stay in `%APPDATA%\youtube-rs\cookies.txt` and are only ever sent to
 
 Home is then a private subscription feed, stored only on this computer. Subscribe from any channel or video, or import your subscriptions:
 
-- **From a browser** where you're signed in to YouTube. Close Chrome, Edge or Brave first, as they lock their cookies while open.
+- **From a browser** where you're signed in to YouTube. Chrome, Edge and Brave open a window to sign in.
 - **From a file:** Google Takeout's `subscriptions.csv`, or a NewPipe / FreeTube export.
 
 ## Keyboard

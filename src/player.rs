@@ -101,6 +101,8 @@ pub struct Player {
     host: HWND,
     cmd: Sender<Value>,
     pub state: Arc<Mutex<State>>,
+    /// the window has a shape (holes cut out of it)
+    cut: bool,
     placed: Option<([i32; 4], Vec<[i32; 4]>)>,
     pub started: bool,
     wake: Option<Wake>,
@@ -155,7 +157,7 @@ fn host_window(parent: isize) -> HWND {
 
 /// Puts mpv in a job object that closes with our process, so mpv never outlives the app
 /// (even if the app crashes or is killed).
-fn kill_with_us(child: &Child) {
+pub fn kill_with_us(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::*;
     unsafe {
@@ -207,6 +209,7 @@ impl Player {
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
             overlays: [(None, 0); 3],
+            cut: false,
             filled: None,
         }
     }
@@ -632,10 +635,13 @@ impl Player {
         if key == self.placed {
             // hidden, but something (mpv, while it quits) showed it again: a black box
             if key.is_none() && unsafe { IsWindowVisible(self.host) } != 0 {
+                crate::backend::SHOW_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
                 unsafe { ShowWindow(self.host, SW_HIDE) };
             }
             return;
         }
+        // what was under it shows again
+        crate::backend::SHOW_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
             match r {
@@ -644,7 +650,7 @@ impl Player {
                     SetWindowPos(self.host, HWND_TOP, x, y, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     let old_holes = self.placed.as_ref().map(|(_, hh)| hh.clone()).unwrap_or_default();
                     if holes.is_empty() {
-                        if !old_holes.is_empty() {
+                        if std::mem::take(&mut self.cut) {
                             SetWindowRgn(self.host, std::ptr::null_mut(), 1);
                         }
                     } else if holes != old_holes || old_size != Some((w, h)) {
@@ -656,6 +662,7 @@ impl Player {
                         }
                         // the window owns the region from here on
                         SetWindowRgn(self.host, rgn, 1);
+                        self.cut = true;
                     }
                 }
                 None => {

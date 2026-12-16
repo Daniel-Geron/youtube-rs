@@ -681,6 +681,7 @@ impl App {
         let main = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
         let Some(p) = &self.player else { return };
         self.popout = crate::popout::Popout::open(p.host(), main, self.settings.popout_rect, self.wake.clone());
+        backend::SHOW_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Puts the video back into the app.

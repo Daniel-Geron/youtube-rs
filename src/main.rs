@@ -6,6 +6,7 @@ mod auth;
 mod backend;
 mod bezel;
 mod bidi;
+mod chromium;
 mod ext;
 mod feed;
 mod frame;

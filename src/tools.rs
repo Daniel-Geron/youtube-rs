@@ -200,16 +200,26 @@ pub fn show_in_folder(path: &Path) {
     let _ = Command::new(windows.join("explorer.exe")).arg(format!("/select,{}", path.display())).spawn();
 }
 
-/// Subscriptions of a signed-in browser (yt-dlp reads the browser's YouTube cookies).
+/// Subscriptions of a signed-in browser (yt-dlp reads the browser's YouTube cookies; Chrome,
+/// Edge and Brave open a window to sign in).
 pub fn subscriptions_from_browser(browser: &str) -> Result<Vec<(String, String)>, String> {
     let exe = ytdlp().ok_or("yt-dlp isn't installed.")?;
+    let file = if crate::chromium::is(browser) { Some(crate::auth::window_cookie_file(browser)?) } else { None };
     let mut cmd = Command::new(exe);
-    cmd.args(["--cookies-from-browser", browser, "--flat-playlist", "-J", "--encoding", "utf-8"]);
+    match &file {
+        Some(f) => cmd.arg("--cookies").arg(f),
+        None => cmd.args(["--cookies-from-browser", browser]),
+    };
+    cmd.args(["--flat-playlist", "-J", "--encoding", "utf-8"]);
     if let Some(js) = js_runtime() {
         cmd.args(["--js-runtimes", js]);
     }
     cmd.arg("https://www.youtube.com/feed/channels");
-    let out = cmd.stdin(Stdio::null()).creation_flags(NO_WINDOW).output().map_err(|e| e.to_string())?;
+    let out = cmd.stdin(Stdio::null()).creation_flags(NO_WINDOW).output();
+    if let Some(f) = file {
+        let _ = std::fs::remove_file(f);
+    }
+    let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("yt-dlp failed").replace("ERROR: ", "");

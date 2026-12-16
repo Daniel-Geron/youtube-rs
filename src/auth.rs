@@ -1,5 +1,6 @@
-//! Optional sign-in: your YouTube cookies, copied from a browser where you're signed in (via
-//! yt-dlp's cookie reader). With them, YouTube's API returns *your* home feed, your
+//! Optional sign-in: your YouTube cookies, copied from Firefox if you're signed in there (via
+//! yt-dlp's cookie reader), or from a sign-in window of Chrome, Edge or Brave (chromium.rs).
+//! With them, YouTube's API returns *your* home feed, your
 //! subscriptions and your "up next" picks, and what you watch here counts in your YouTube
 //! history (so recommendations keep improving). The cookies stay in
 //! %APPDATA%\youtube-rs\cookies.txt and are only ever sent to youtube.com.
@@ -26,10 +27,6 @@ fn file() -> std::path::PathBuf {
 impl Account {
     fn get(&self, name: &str) -> Option<&str> {
         self.cookies.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-
-    fn valid(&self) -> bool {
-        self.get("SAPISID").or_else(|| self.get("__Secure-3PAPISID")).is_some()
     }
 
     /// The `Cookie` and `Authorization` headers for an API request.
@@ -79,7 +76,7 @@ pub fn load() {
     let Ok(text) = std::fs::read_to_string(file()) else { return };
     let browser = text.lines().find_map(|l| l.strip_prefix("# browser: ")).unwrap_or("").to_string();
     let a = Account { cookies: parse(&text), browser };
-    if a.valid() {
+    if valid(&a.cookies) {
         *ACCOUNT.write().unwrap() = Some(a);
     }
 }
@@ -101,14 +98,27 @@ pub fn browser() -> String {
 /// signed in, yt-dlp still gets the streams. A fresh copy per `user` (each yt-dlp run rewrites
 /// the file it's given, so runs at the same time each get their own).
 pub fn tool_cookie_file(user: &str) -> Option<std::path::PathBuf> {
-    let a = current()?;
+    write_cookie_file(user, &current()?.cookies)
+}
+
+fn write_cookie_file(user: &str, cookies: &[(String, String)]) -> Option<std::path::PathBuf> {
     let mut text = String::from("# Netscape HTTP Cookie File\n");
-    for (k, v) in &a.cookies {
+    for (k, v) in cookies {
         text.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"));
     }
     let path = crate::store::cache_dir().join(format!("cookies-{user}.txt"));
     std::fs::write(&path, text).ok()?;
     Some(path)
+}
+
+/// A cookie file for yt-dlp from a sign-in window of `browser` (a Chromium one), without
+/// signing this app in. The caller deletes it.
+pub fn window_cookie_file(browser: &str) -> Result<std::path::PathBuf, String> {
+    let cookies = crate::chromium::cookies(browser, true)?;
+    if !signed_in() {
+        crate::chromium::forget();
+    }
+    write_cookie_file("import", &cookies).ok_or("Couldn't save the cookies.".into())
 }
 
 pub fn sign_out() {
@@ -119,6 +129,7 @@ pub fn sign_out() {
     }
     *ACCOUNT.write().unwrap() = None;
     let _ = std::fs::remove_file(file());
+    std::thread::spawn(crate::chromium::forget);
 }
 
 /// YouTube stopped taking the cookies `used` (the browser renewed its session, which ends
@@ -137,11 +148,22 @@ pub fn refresh(used: &Account) -> bool {
         return false;
     }
     *last = Some(std::time::Instant::now());
-    sign_in(&used.browser).is_ok() && current().is_some_and(|now| now != *used)
+    copy_cookies(&used.browser, false).is_ok() && current().is_some_and(|now| now != *used)
 }
 
-/// Copies the YouTube cookies of a browser where you're signed in.
+/// Signs in with a browser: Firefox's YouTube cookies, or a sign-in window of the others.
 pub fn sign_in(browser: &str) -> Result<(), String> {
+    copy_cookies(browser, true)
+}
+
+/// `ask`: a Chromium browser may open its sign-in window.
+fn copy_cookies(browser: &str, ask: bool) -> Result<(), String> {
+    let cookies = if crate::chromium::is(browser) { crate::chromium::cookies(browser, ask)? } else { from_disk(browser)? };
+    save(Account { cookies, browser: browser.to_string() })
+}
+
+/// The YouTube cookies of a browser where you're signed in, read from its files.
+fn from_disk(browser: &str) -> Result<Vec<(String, String)>, String> {
     let exe = crate::tools::ytdlp().ok_or("yt-dlp isn't installed.")?;
     let tmp = std::env::temp_dir().join(format!("youtube-rs-cookies-{}.txt", std::process::id()));
     let mut cmd = Command::new(exe);
@@ -152,19 +174,22 @@ pub fn sign_in(browser: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(&tmp).unwrap_or_default();
     let _ = std::fs::remove_file(&tmp);
     let cookies = parse(&text);
-    let a = Account { cookies, browser: browser.to_string() };
-    if !a.valid() {
+    if !valid(&cookies) {
         let err = String::from_utf8_lossy(&out.stderr);
-        if err.contains("DPAPI") || err.contains("decrypt") {
-            return Err(format!("Couldn't read {browser}'s cookies (Chromium browsers encrypt them now). Use Firefox, or close {browser} completely and retry."));
-        }
         if let Some(l) = err.lines().rev().find(|l| l.contains("ERROR")) {
             return Err(l.replace("ERROR: ", ""));
         }
         return Err(format!("You don't seem to be signed in to YouTube in {browser}."));
     }
-    // keep only youtube.com's cookies
-    let mut save = format!("# Netscape HTTP Cookie File\n# browser: {browser}\n");
+    Ok(cookies)
+}
+
+fn valid(cookies: &[(String, String)]) -> bool {
+    cookies.iter().any(|(k, _)| k == "SAPISID" || k == "__Secure-3PAPISID")
+}
+
+fn save(a: Account) -> Result<(), String> {
+    let mut save = format!("# Netscape HTTP Cookie File\n# browser: {}\n", a.browser);
     for (k, v) in &a.cookies {
         save.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"));
     }

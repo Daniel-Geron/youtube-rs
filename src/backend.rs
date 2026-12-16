@@ -43,6 +43,8 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     app: Option<A>,
     gfx: Option<Gfx>,
     textures: Textures,
+    /// what's on screen, to repaint only what changes (the clock ticks, the rest stands still)
+    drawn: Damage,
     next_repaint: Option<Instant>,
     /// one refresh of the window's monitor: animations repaint at this pace, not flat out
     frame_interval: Duration,
@@ -167,6 +169,7 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
         app: None,
         gfx: None,
         textures: Textures::default(),
+        drawn: Damage::default(),
         next_repaint: None,
         frame_interval: Duration::from_micros(16_667),
         frame_start: Instant::now(),
@@ -211,6 +214,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         for (id, deltas) in &full.textures_delta.set {
             for delta in deltas {
                 self.textures.set(*id, delta);
+                self.drawn.texture_changed(*id, delta.pos.is_none());
             }
         }
 
@@ -224,11 +228,32 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
                     let t1 = Instant::now();
-                    let mut target = Target { buf: &mut buf, w: size.width as usize, h: size.height as usize };
-                    raster::clear(&mut target, self.clear_color);
-                    raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point);
+                    let (w, h) = (size.width as usize, size.height as usize);
+                    let parts = self.drawn.update(&prims, full.pixels_per_point, w, h, buf.age() == 1);
+                    let mut piece: Vec<u32> = vec![];
+                    for [x0, y0, x1, y1] in &parts {
+                        let (pw, ph) = (x1 - x0, y1 - y0);
+                        piece.clear();
+                        piece.resize(pw * ph, self.clear_color);
+                        raster::paint_region(&mut Target { buf: &mut piece, w: pw, h: ph }, &self.textures, &prims, full.pixels_per_point, [*x0 as f32, *y0 as f32]);
+                        for y in 0..ph {
+                            let at = (y0 + y) * w + x0;
+                            buf[at..at + pw].copy_from_slice(&piece[y * pw..(y + 1) * pw]);
+                        }
+                    }
                     raster_time = t1.elapsed();
-                    let _ = buf.present();
+                    if SHOW_ALL.swap(false, std::sync::atomic::Ordering::Relaxed) || self.drawn.shown.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                        self.drawn.shown = Some(Instant::now());
+                        let _ = buf.present();
+                    } else if !parts.is_empty() {
+                        let rect = |r: &[usize; 4]| softbuffer::Rect {
+                            x: r[0] as u32,
+                            y: r[1] as u32,
+                            width: NonZeroU32::new((r[2] - r[0]) as u32).unwrap_or(NonZeroU32::MIN),
+                            height: NonZeroU32::new((r[3] - r[1]) as u32).unwrap_or(NonZeroU32::MIN),
+                        };
+                        let _ = buf.present_with_damage(&parts.iter().map(rect).collect::<Vec<_>>());
+                    }
                 }
             }
             let parts = app
@@ -322,7 +347,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                 el.exit();
                 return;
             }
+            WindowEvent::Focused(_) | WindowEvent::Occluded(_) => SHOW_ALL.store(true, std::sync::atomic::Ordering::Relaxed),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                SHOW_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
                 gfx.window.request_redraw();
             }
             _ => {}
@@ -336,10 +363,11 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
     fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
         let UserEvent::Repaint(delay) = event;
         let Some(gfx) = self.gfx.as_ref() else { return };
-        if delay.is_zero() {
+        // (never sooner than the monitor's next refresh: an animation asks on every frame)
+        let t = (Instant::now() + delay.min(Duration::from_secs(3600 * 24))).max(self.frame_start + self.frame_interval);
+        if t <= Instant::now() {
             gfx.window.request_redraw();
         } else if delay < Duration::from_secs(3600 * 24) {
-            let t = Instant::now() + delay;
             self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
         }
     }
@@ -357,6 +385,103 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             None => el.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+/// Set when the next frame must be put on screen whole, not just what changed: the video
+/// window moved or went away, so what was under it shows again.
+pub static SHOW_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Finds what changed between frames: the seek bar and hover effects move while the rest of the
+/// window stands still, and drawing only that keeps the CPU idle.
+#[derive(Default)]
+struct Damage {
+    /// per mesh of the last frame: a hash of it, and where it was (pixels)
+    last: Vec<(u64, [usize; 4])>,
+    size: (usize, usize),
+    /// counts up when a texture's pixels are replaced
+    versions: std::collections::HashMap<egui::TextureId, u64>,
+    /// when the whole window was last put on screen
+    shown: Option<Instant>,
+}
+
+impl Damage {
+    fn texture_changed(&mut self, id: egui::TextureId, whole: bool) {
+        // (glyphs are only ever added to the font's: what's drawn with it stays right)
+        if whole || !matches!(id, egui::TextureId::Managed(0)) {
+            *self.versions.entry(id).or_default() += 1;
+        }
+    }
+
+    /// The parts to draw again: x0, y0, x1, y1. `kept`: the buffer still has the last frame.
+    fn update(&mut self, prims: &[egui::ClippedPrimitive], ppp: f32, w: usize, h: usize, kept: bool) -> Vec<[usize; 4]> {
+        let new: Vec<(u64, [usize; 4])> = prims.iter().filter_map(|p| self.mesh(p, ppp, w, h)).collect();
+        let old = std::mem::replace(&mut self.last, new);
+        let new = &self.last;
+        if !kept || std::mem::replace(&mut self.size, (w, h)) != (w, h) {
+            self.size = (w, h);
+            return vec![[0, 0, w, h]];
+        }
+        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let rest = old.len().min(new.len()) - same;
+        let tail = old.iter().rev().zip(new.iter().rev()).take(rest).take_while(|(a, b)| a == b).count();
+        let (old, new) = (&old[same..old.len() - tail], &new[same..new.len() - tail]);
+        let mut parts: Vec<[usize; 4]> = vec![];
+        // the same number of meshes: compare them one by one, else all of them changed
+        let pairwise = old.len() == new.len();
+        for i in 0..old.len().max(new.len()) {
+            if pairwise && old[i] == new[i] {
+                continue;
+            }
+            for r in [old.get(i), new.get(i)].into_iter().flatten().map(|m| m.1) {
+                add_part(&mut parts, r);
+            }
+        }
+        if parts.len() > 12 {
+            let all = parts.iter().fold([w, h, 0, 0], |a, r| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]);
+            return vec![all];
+        }
+        parts
+    }
+
+    fn mesh(&self, p: &egui::ClippedPrimitive, ppp: f32, w: usize, h: usize) -> Option<(u64, [usize; 4])> {
+        let egui::epaint::Primitive::Mesh(m) = &p.primitive else { return None };
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |v: u64| hash = (hash.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let two = |a: f32, b: f32| (a.to_bits() as u64) << 32 | b.to_bits() as u64;
+        add(match m.texture_id {
+            egui::TextureId::Managed(i) => i,
+            egui::TextureId::User(i) => !i,
+        });
+        add(self.versions.get(&m.texture_id).copied().unwrap_or(0));
+        add(two(p.clip_rect.min.x, p.clip_rect.min.y));
+        add(two(p.clip_rect.max.x, p.clip_rect.max.y));
+        let mut b = egui::Rect::NOTHING;
+        for v in &m.vertices {
+            b.extend_with(v.pos);
+            add(two(v.pos.x, v.pos.y));
+            add(two(v.uv.x, v.uv.y));
+            add(u32::from_le_bytes(v.color.to_array()) as u64);
+        }
+        for i in m.indices.chunks(2) {
+            add((i[0] as u64) << 32 | i.get(1).copied().unwrap_or(0) as u64);
+        }
+        let r = b.intersect(p.clip_rect);
+        if !r.is_positive() {
+            return None;
+        }
+        let px = |v: f32, max: usize| v.clamp(0.0, max as f32) as usize;
+        let r = [px((r.left() * ppp).floor() - 1.0, w), px((r.top() * ppp).floor() - 1.0, h), px((r.right() * ppp).ceil() + 1.0, w), px((r.bottom() * ppp).ceil() + 1.0, h)];
+        (r[0] < r[2] && r[1] < r[3]).then_some((hash, r))
+    }
+}
+
+/// Adds a part, joined with the ones it overlaps.
+fn add_part(parts: &mut Vec<[usize; 4]>, mut r: [usize; 4]) {
+    while let Some(i) = parts.iter().position(|p| p[0] <= r[2] && r[0] <= p[2] && p[1] <= r[3] && r[1] <= p[3]) {
+        let p = parts.swap_remove(i);
+        r = [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[2]), r[3].max(p[3])];
+    }
+    parts.push(r);
 }
 
 /// The main window's HWND, for embedding the video player as a child window.

@@ -1076,7 +1076,7 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Close Chrome / Edge / Brave first: they lock their cookies while open.").font(font(12.5)).color(p.dim));
+            ui.label(egui::RichText::new("Chrome, Edge and Brave open a window to sign in.").font(font(12.5)).color(p.dim));
             ui.add_space(16.0);
             if ui.add_enabled(!self.importing, egui::Button::new(format!("{}  Import a file (Google Takeout subscriptions.csv, NewPipe, FreeTube)", icon::FOLDER)).min_size(vec2(0.0, 36.0))).clicked() {
                 acts.push(Act::ImportFile);
@@ -2026,7 +2026,7 @@ impl App {
                         sign_in_buttons(ui, p, signing_in, acts);
                     }
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("How it works: your browser's YouTube cookies are copied (by yt-dlp) into this app's data folder and are only ever sent to youtube.com. Signing out deletes them.").font(font(12.5)).color(p.dim));
+                    ui.label(egui::RichText::new("How it works: the browser's YouTube cookies are copied into this app's data folder and are only ever sent to youtube.com. Your password stays in the browser. Signing out deletes the cookies.").font(font(12.5)).color(p.dim));
                 }
                 _ => {
                     heading(ui, "Downloads", "");
@@ -2127,7 +2127,7 @@ pub fn sign_in_buttons(ui: &mut Ui, p: theme::Pal, busy: bool, acts: &mut Vec<Ac
             ui.spinner();
         }
     });
-    ui.label(egui::RichText::new("Use a browser where you're signed in to YouTube. Firefox works best: Chrome, Edge and Brave encrypt their cookies and must be fully closed (and may still refuse).").font(font(12.5)).color(p.dim));
+    ui.label(egui::RichText::new(if busy { "If a sign-in window opened, sign in to YouTube there. It closes by itself when done." } else { "Firefox: be signed in to YouTube there already. Chrome, Edge and Brave open a window where you sign in once." }).font(font(12.5)).color(p.dim));
 }
 
 enum PageRef<'a> {

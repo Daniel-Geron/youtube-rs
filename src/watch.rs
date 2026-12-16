@@ -241,10 +241,12 @@ impl App {
             }
         }
         let to = self.glow_to.clone()?;
-        let k = ((now - self.glow_since) / 0.9) as f32;
+        // (in steps: it's a soft blur, and each step redraws most of the window)
+        let step = 1.0 / 15.0;
+        let k = (((now - self.glow_since) / step).floor() * step / 0.9) as f32;
         let shown = match &self.glow_from {
             Some(from) if k < 1.0 => {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(step));
                 let e = k * k * (3.0 - 2.0 * k);
                 Arc::new(crate::images::Glow::mix(from, &to, e))
             }
