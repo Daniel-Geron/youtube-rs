@@ -69,7 +69,9 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 
 ### Player
 
+- Plays the videos you downloaded, offline too
 - Pop-out player, and a mini player while you browse
+- The video shrinks into the corner while you read the comments
 - Ambient mode: the video's colors glow around the player, and fill the black bars in full screen
 - Chapters on the seek bar, captions, and resume where you left off
 - Loud videos turned down to YouTube's loudness target

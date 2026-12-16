@@ -112,12 +112,14 @@ pub struct Player {
     bezel_gen: Arc<std::sync::atomic::AtomicU64>,
     /// seconds seeked by quick repeats, and when last: "20 seconds" after two presses
     seek_sum: std::cell::Cell<(f64, Option<Instant>)>,
-    /// the pictures shown over the video (full screen's bars): per overlay, what's shown
+    /// the pictures shown over the video (full screen's bars, its rounded corners): per overlay, what's shown
     /// (a hash of place + pixels) and how many times its file was written
-    overlays: [(Option<u64>, u32); 3],
+    overlays: [(Option<u64>, u32); 4],
     /// full screen on a screen of another shape: the screen's aspect ratio the video is
     /// padded out to, with its blurred colors in the bars (see `fill`)
     filled: Option<f64>,
+    /// the picture is stretched to the window (see `stretch`)
+    stretched: bool,
 }
 
 unsafe impl Send for Player {}
@@ -208,7 +210,8 @@ impl Player {
             trimmed: (0, None),
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
-            overlays: [(None, 0); 3],
+            overlays: [(None, 0); 4],
+            stretched: false,
             cut: false,
             filled: None,
         }
@@ -354,7 +357,8 @@ impl Player {
             reader(events, state, tx, wake);
         });
         self.started = true;
-        self.overlays = [(None, 0); 3];
+        self.overlays = [(None, 0); 4];
+        self.stretched = false;
         Ok(())
     }
 
@@ -426,13 +430,23 @@ impl Player {
         }
     }
 
+    /// Stretches the picture to the window: for when their shapes differ by a pixel of
+    /// rounding, which would show as a thin black line at one edge.
+    pub fn stretch(&mut self, on: bool) {
+        if on != self.stretched && self.started {
+            self.stretched = on;
+            self.set("keepaspect", json!(!on));
+        }
+    }
+
     pub fn osd(&self, text: &str) {
         self.command(json!(["show-text", text, 1400]));
     }
 
     /// Starts playing a video (from `start` seconds): direct streams when YouTube's iOS API
-    /// gives playable ones, else through yt-dlp.
-    pub fn load(&mut self, id: &str, start: f64, format: &str, pref: crate::streams::Pref, opts: &Options, segments: Vec<(Segment, SegAction)>, wake: Wake) -> Result<(), String> {
+    /// gives playable ones, else through yt-dlp. With a `file`, that plays instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(&mut self, id: &str, file: Option<&std::path::Path>, start: f64, format: &str, pref: crate::streams::Pref, opts: &Options, segments: Vec<(Segment, SegAction)>, wake: Wake) -> Result<(), String> {
         if !self.started {
             self.start(opts, wake.clone())?;
         }
@@ -457,6 +471,14 @@ impl Player {
         };
         // stop the previous video right away instead of letting it play on while we look up
         self.set("pause", json!(true));
+        if let Some(f) = file {
+            self.set("start", json!(if start > 1.0 { format!("{start:.1}") } else { "none".into() }));
+            self.set("audio-files", json!(Vec::<String>::new()));
+            self.set("volume-gain", json!(0.0));
+            self.command(json!(["loadfile", f.to_string_lossy(), "replace"]));
+            self.set("pause", json!(false));
+            return Ok(());
+        }
         open_streams(self.state.clone(), self.cmd.clone(), wake, seq, id.to_string(), pref, format.to_string(), start, false);
         Ok(())
     }
@@ -699,8 +721,8 @@ impl Drop for Player {
         }
         // the copy of your cookies given to mpv (and its yt-dlp)
         let _ = std::fs::remove_file(crate::store::cache_dir().join("cookies-mpv.txt"));
-        // the full screen bars' pictures
-        for id in 1..=2 {
+        // the pictures shown over the video
+        for id in 1..=self.overlays.len() {
             for n in 0..8 {
                 let _ = std::fs::remove_file(crate::store::cache_dir().join(format!("overlay-{id}-{n}.bgra")));
             }

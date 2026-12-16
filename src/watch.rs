@@ -13,6 +13,8 @@ use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 
 const CONTROLS_H: f32 = 58.0;
+/// The video's corner radius, as on youtube.com.
+pub const ROUND: f32 = 12.0;
 
 pub fn clock(t: f64) -> String {
     let t = t.max(0.0) as u64;
@@ -83,7 +85,8 @@ impl App {
         }
         let pad = 24.0;
         let theater = self.settings.theater || r.width() < 1000.0;
-        let hide_related = self.settings.hide_related;
+        let local = self.now.as_ref().is_some_and(|n| !n.video.on_youtube());
+        let hide_related = self.settings.hide_related || local;
         let side_w = if hide_related || r.width() < 1000.0 { 0.0 } else { (r.width() * 0.3).clamp(340.0, 420.0) };
         let (video, lower) = if theater {
             let h = (r.width() * 9.0 / 16.0).min(r.height() * 0.72).max(200.0);
@@ -98,6 +101,25 @@ impl App {
             let video = Rect::from_min_size(r.min + vec2(pad + (w - vw) / 2.0, pad * 0.5), vec2(vw, h));
             (video, Rect::from_min_max(pos2(r.left(), video.bottom() + CONTROLS_H), r.max))
         };
+        // scrolled down to the comments, the video moves out of their way: to the top of the
+        // related videos' column, or (without one) it gets smaller where it is
+        let (full, full_lower) = (video, lower);
+        let column = (side_w > 0.0).then(|| if theater { r.right() - pad - side_w } else { full.right() + pad });
+        let small = match column {
+            Some(x) => Rect::from_min_size(pos2(x, r.top() + pad * 0.5), vec2(side_w, side_w * 9.0 / 16.0)),
+            None => {
+                let h = (r.height() * 0.3).clamp(150.0, 320.0).min(full.width() * 9.0 / 16.0);
+                Rect::from_center_size(pos2(full.center().x, r.top() + pad * 0.5 + h / 2.0), vec2(h * 16.0 / 9.0, h))
+            }
+        };
+        let dock_key = Id::new("video-docked");
+        let docked = self.settings.shrink_video && small.height() < full.height() * 0.8 && ui.data(|d| d.get_temp(dock_key)).unwrap_or(false);
+        let dock = ui.ctx().animate_bool_with_time_and_easing(dock_key.with("anim"), docked, 0.22, egui::emath::easing::cubic_in_out);
+        let video = full.lerp_towards(&small, dock);
+        // (the column reaches up to the top when the video is beside it)
+        let top = if column.is_some() { r.top() } else { small.bottom() + CONTROLS_H };
+        let lower = Rect::from_min_max(pos2(lower.left(), egui::lerp(lower.top()..=top, dock)), lower.max);
+        self.video_round = [ROUND * if theater { dock } else { 1.0 }; 2];
         let controls = Rect::from_min_size(pos2(video.left(), video.bottom()), vec2(video.width(), CONTROLS_H));
         // ambient mode: the video's colors glow around the player (not in theater mode,
         // where the player spans the window)
@@ -116,19 +138,28 @@ impl App {
             }
         }
         self.video_area(ui, video, acts);
-        self.controls_in_glow = self.settings.ambient && !theater && self.popout.is_none();
-        self.controls(ui, controls, false, acts);
+        self.controls_in_glow = dock > 0.0 || self.settings.ambient && !theater && self.popout.is_none();
+        {
+            // moving, they fade out and back in: the small player has fewer
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(controls).id_salt("watch-controls"));
+            if dock > 0.0 && dock < 1.0 {
+                c.multiply_opacity((dock * 2.0 - 1.0).abs());
+            }
+            self.controls(&mut c, controls, dock > 0.5, acts);
+        }
         self.controls_in_glow = false;
 
         // below the player: info + comments, related on the right
         let (info, side) = if theater {
             let sw = if side_w > 0.0 { side_w } else { 0.0 };
             let info = Rect::from_min_max(lower.min + vec2(pad, 0.0), pos2(lower.right() - pad - if sw > 0.0 { sw + pad } else { 0.0 }, lower.bottom()));
-            let side = Rect::from_min_max(pos2(lower.right() - pad - sw, lower.top() + 8.0), pos2(lower.right() - pad, lower.bottom()));
+            let y = egui::lerp(full_lower.top()..=small.bottom() + CONTROLS_H, dock) + 8.0;
+            let side = Rect::from_min_max(pos2(lower.right() - pad - sw, y), pos2(lower.right() - pad, lower.bottom()));
             (info, (sw > 0.0).then_some(side))
         } else {
-            let info = Rect::from_min_max(pos2(video.left(), lower.top()), pos2(video.right(), lower.bottom()));
-            let side = Rect::from_min_size(pos2(video.right() + pad, r.top() + pad * 0.5), vec2(side_w, r.height() - pad * 0.5));
+            let info = Rect::from_min_max(pos2(full.left(), lower.top()), pos2(full.right(), lower.bottom()));
+            let y = r.top() + egui::lerp(pad * 0.5..=small.bottom() + CONTROLS_H + 8.0 - r.top(), dock);
+            let side = Rect::from_min_max(pos2(full.right() + pad, y), pos2(full.right() + pad + side_w, r.bottom()));
             (info, (side_w > 0.0).then_some(side))
         };
         // the wheel over the info column, when that has nothing (more) to scroll, scrolls the
@@ -160,6 +191,9 @@ impl App {
                     area = area.vertical_scroll_offset(target);
                 }
             }
+            self.comments_y = None;
+            // where the video makes room: the comments' heading is halfway up the column
+            let dock_at = |y: f32| (y - full_lower.height() * 0.5).max(60.0);
             let out = area.show(&mut c, |ui| {
                 ui.set_width(info.width() - 4.0);
                 self.info(ui, acts);
@@ -171,7 +205,21 @@ impl App {
                 if near_bottom && !self.settings.hide_comments {
                     acts.push(Act::MoreComments);
                 }
+                // the column got taller: with few comments (or while they load) it must still
+                // scroll as far, or the video would jump back and forth
+                if let Some(y) = self.comments_y.filter(|_| docked) {
+                    let short = dock_at(y) + 1.0 + r.bottom() - top - ui.min_rect().height();
+                    if short > 0.0 {
+                        ui.add_space(short);
+                    }
+                }
             });
+            let at = out.state.offset().y;
+            let dock_now = self.comments_y.is_some_and(|y| at > dock_at(y) - if docked { 40.0 } else { 0.0 });
+            if dock_now != docked {
+                ui.data_mut(|d| d.insert_temp(dock_key, dock_now));
+                ui.ctx().request_repaint();
+            }
             let room = out.content_size.y - out.inner_rect.height();
             ui.data_mut(|d| d.insert_temp(key, (out.state.offset().y, room)));
             // scrolled: the column's top edge, under the player, fades instead of cutting off
@@ -221,7 +269,7 @@ impl App {
     /// preview frames), else its thumbnail's; a change fades in over a moment.
     fn ambient_glow(&mut self, ctx: &egui::Context) -> Option<std::sync::Arc<crate::images::Glow>> {
         use std::sync::Arc;
-        let id = self.now.as_ref().map(|n| n.video.id.clone())?;
+        let id = self.now.as_ref().filter(|n| n.video.on_youtube()).map(|n| n.video.id.clone())?;
         let st = self.snap();
         let live = crate::streams::storyboard(&id).filter(|_| st.duration > 0.0).and_then(|sb| {
             let (url, col, row) = sb.frame(st.time, st.duration);
@@ -258,10 +306,15 @@ impl App {
 
     fn video_area(&mut self, ui: &mut Ui, r: Rect, acts: &mut Vec<Act>) {
         let p = self.pal;
+        let st = self.snap();
         // (full screen with the video showing: nothing under the bars mpv draws, so their
         // see-through parts stay see-through)
         if !(self.fullscreen && self.overlay_video) {
-            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            // (just inside the video's round corners, whose edge blends with the page: see
+            // `Corners`)
+            let round = self.video_round[0];
+            let inset = if round > 0.0 && self.popout.is_none() && st.error.is_none() { 1.5 } else { 0.0 };
+            ui.painter().rect_filled(r.shrink(inset), (round - inset).max(0.0), Color32::BLACK);
         }
         if self.popout.is_some() {
             // the video is in the pop-out window
@@ -273,7 +326,6 @@ impl App {
             }
             return;
         }
-        let st = self.snap();
         if let Some(err) = &st.error {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(30.0)));
             c.vertical_centered(|ui| {
@@ -283,12 +335,13 @@ impl App {
                 ui.label(egui::RichText::new(err).color(theme::hex(0xaaaaaa)));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(ui.available_width() / 2.0 - 120.0);
+                    let buttons = if self.now.as_ref().is_some_and(|n| n.video.on_youtube()) { 240.0 } else { 80.0 };
+                    ui.add_space((ui.available_width() - buttons) / 2.0);
                     if ui.button(format!("{}  Retry", icon::REFRESH)).clicked() {
                         self.player_error = None;
                         self.reload_current();
                     }
-                    if let Some(n) = &self.now {
+                    if let Some(n) = self.now.as_ref().filter(|n| n.video.on_youtube()) {
                         if ui.button(format!("{}  Open in browser", icon::EXPAND)).clicked() {
                             acts.push(Act::Browser(n.video.url()));
                         }
@@ -638,18 +691,26 @@ impl App {
         }
         // quality
         let qr = Rect::from_center_size(pos2(rx - 14.0, row_y), vec2(64.0, 32.0));
-        let qlabel = if self.settings.audio_only { "Audio".to_string() } else if self.settings.quality == 0 { "Best".into() } else { format!("{}p", self.settings.quality) };
+        // (a downloaded file has the one it has; picking another streams the video instead)
+        let (file, on_youtube) = self.now.as_ref().map_or((false, true), |n| (n.video.file.is_some(), n.video.on_youtube()));
+        let qlabel = if file { "File".to_string() } else if self.settings.audio_only { "Audio".to_string() } else if self.settings.quality == 0 { "Best".into() } else { format!("{}p", self.settings.quality) };
         let qresp = ui.interact(qr, Id::new("quality"), Sense::click());
         if qresp.hovered() {
             ui.painter().rect_filled(qr, 16.0, pal.hover);
         }
         ui.painter().text(qr.center(), Align2::CENTER_CENTER, qlabel, bold(13.0), fg);
-        let qresp = qresp.on_hover_text("Quality");
+        let qresp = qresp.on_hover_text(match (file, on_youtube) {
+            (false, _) => "Quality",
+            (true, true) => "Playing your download. Pick a quality to stream it instead.",
+            (true, false) => "Playing a file",
+        });
         let mut new_q = None;
-        egui::Popup::menu(&qresp).show(|ui| {
+        let menu = egui::Popup::menu(&qresp);
+        let menu = if on_youtube { menu } else { menu.open(false) };
+        menu.show(|ui| {
             ui.set_min_width(160.0);
             for q in [0u32, 2160, 1440, 1080, 720, 480, 360, 240, 144] {
-                if ui.selectable_label(!self.settings.audio_only && self.settings.quality == q, quality_label(q)).clicked() {
+                if ui.selectable_label(!file && !self.settings.audio_only && self.settings.quality == q, quality_label(q)).clicked() {
                     new_q = Some((q, false));
                 }
             }
@@ -662,6 +723,9 @@ impl App {
             self.settings.quality = q;
             self.settings.audio_only = audio;
             self.settings_dirty = true;
+            if let Some(n) = &mut self.now {
+                n.video.file = None;
+            }
             self.reload_current();
         }
         rx -= if narrow { 70.0 } else { 82.0 };
@@ -758,13 +822,22 @@ impl App {
                 acts.push(Act::Copy(title.clone()));
                 ui.close();
             }
-            if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
+            if video.on_youtube() && ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
                 acts.push(Act::Copy(format!("https://youtu.be/{}", video.id)));
                 ui.close();
             }
         });
         if let Some(e) = err {
+            let e = if video.file.is_some() { "Playing your download. Its YouTube page couldn't be loaded.".to_string() } else { e };
             ui.label(egui::RichText::new(e).color(p.dim));
+        }
+        if let Some(f) = video.file.as_ref().filter(|_| !video.on_youtube()) {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(f.to_string_lossy()).color(p.dim));
+            if ui.link("Show in folder").clicked() {
+                crate::tools::show_in_folder(f);
+            }
+            return;
         }
         ui.add_space(10.0);
         // channel row + actions
@@ -952,6 +1025,7 @@ impl App {
         }
         if !self.settings.hide_comments {
             ui.add_space(18.0);
+            self.comments_y = Some(ui.cursor().top() - ui.min_rect().top());
             self.comments(ui, acts);
         }
     }
@@ -1064,7 +1138,7 @@ impl App {
         let newest = now.comments_newest;
         let replies = now.replies.clone();
         let Some(c) = comments else {
-            if loading || now.watch.is_none() {
+            if loading || now.watch.is_none() && now.watch_error.is_none() {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(egui::RichText::new("Loading comments…").color(p.dim));
@@ -1157,8 +1231,10 @@ impl App {
         let p = self.pal;
         let Some(now) = &self.now else { return };
         let Some(w) = now.watch.clone() else {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.spinner());
+            if now.watch_error.is_none() {
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| ui.spinner());
+            }
             return;
         };
         let cur = now.video.id.clone();
@@ -1345,6 +1421,7 @@ impl App {
         });
         if self.now.is_some() {
             self.video_rect = Some(video);
+            self.video_round = [10.0, 0.0];
         }
     }
 
@@ -1409,6 +1486,9 @@ impl App {
         let rect = self.video_rect.take();
         let mut holes = std::mem::take(&mut self.video_holes);
         if self.popout.is_some() {
+            if let Some(pl) = &mut self.player {
+                pl.stretch(false);
+            }
             return; // the pop-out window has the video
         }
         let Some(pl) = &mut self.player else { return };
@@ -1423,6 +1503,8 @@ impl App {
         let video = size.0 as f64 / size.1.max(1) as f64;
         let fill = self.fullscreen && self.overlay_video && self.settings.ambient && size.0 > 0 && (video / screen - 1.0).abs() > 0.03;
         pl.fill(fill.then_some(screen));
+        let wide = r.height() as f64 * video;
+        pl.stretch(size.0 > 0 && !fill && (wide - r.width() as f64).abs() < 1.5 + r.width() as f64 * 0.002);
         ctx.memory(|m| {
             for l in m.areas().visible_layer_ids() {
                 // full screen's seek preview is drawn by mpv with the bars, no hole for it
@@ -1438,7 +1520,7 @@ impl App {
         });
         let ppp = ctx.pixels_per_point();
         let phys = [(r.left() * ppp).round() as i32, (r.top() * ppp).round() as i32, (r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32];
-        let local: Vec<[i32; 4]> = holes
+        let mut local: Vec<[i32; 4]> = holes
             .iter()
             .filter_map(|h| {
                 let i = h.intersect(r);
@@ -1451,7 +1533,85 @@ impl App {
                 })
             })
             .collect();
+        self.corners = None;
+        let round = self.video_round.map(|r| (r * ppp).round() as i32);
+        if !self.fullscreen && round != [0, 0] {
+            let c = Corners { video: phys, round };
+            local.extend(c.holes());
+            // while the size changes, mpv would draw them in the wrong place
+            if std::mem::replace(&mut self.corner_size, [phys[2], phys[3]]) == [phys[2], phys[3]] {
+                self.corners = Some(c);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
         pl.place(Some(phys), local);
+    }
+}
+
+/// The video's round corners (all in pixels). A window's shape has hard, jagged edges, so the
+/// shape only leaves out what's fully outside, and mpv draws the page's own colors over the
+/// edge itself, see-through as far as the curve covers each pixel.
+pub struct Corners {
+    /// x, y, w, h in our window
+    video: [i32; 4],
+    /// radius at the top and the bottom
+    round: [i32; 2],
+}
+
+impl Corners {
+    /// How much of pixel `x`, `y` (counted from the corner) is inside a corner of radius `r`.
+    fn inside(x: i32, y: i32, r: i32) -> f32 {
+        let c = |v: i32| r as f32 - v as f32 - 0.5;
+        (r as f32 - c(x).hypot(c(y)) + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// The round ones: which (right, bottom), and the radius.
+    fn each(&self) -> impl Iterator<Item = (bool, bool, i32)> + '_ {
+        [(false, false), (true, false), (false, true), (true, true)].into_iter().map(|(right, bottom)| (right, bottom, self.round[bottom as usize])).filter(|c| c.2 > 0)
+    }
+
+    /// What to cut out of the video window: x0, y0, x1, y1, row by row.
+    fn holes(&self) -> Vec<[i32; 4]> {
+        let [_, _, w, h] = self.video;
+        let mut v = vec![];
+        for (right, bottom, r) in self.each() {
+            for y in 0..r {
+                let n = (0..r).take_while(|x| Self::inside(*x, y, r) <= 0.0).count() as i32;
+                if n > 0 {
+                    let (x0, y0) = (if right { w - n } else { 0 }, if bottom { h - 1 - y } else { y });
+                    v.push([x0, y0, x0 + n, y0 + 1]);
+                }
+            }
+        }
+        v
+    }
+
+    /// The squares around the corners, in our window: x, y, w, h.
+    pub fn parts(&self) -> Vec<[i32; 4]> {
+        let [x, y, w, h] = self.video;
+        self.each().map(|(right, bottom, r)| [if right { x + w - r } else { x }, if bottom { y + h - r } else { y }, r, r]).collect()
+    }
+
+    /// The pictures for mpv to show over the corners (in the video window, premultiplied
+    /// BGRA), from the page's pixels there.
+    pub fn pictures(&self, page: &[Vec<u32>]) -> Vec<([i32; 4], Vec<u8>)> {
+        let [vx, vy, ..] = self.video;
+        self.each()
+            .zip(self.parts())
+            .zip(page)
+            .map(|(((right, bottom, r), [x, y, w, h]), px)| {
+                let mut out = Vec::with_capacity(px.len() * 4);
+                for (i, c) in px.iter().enumerate() {
+                    let (i, j) = (i as i32 % r, i as i32 / r);
+                    let a = 1.0 - Self::inside(if right { r - 1 - i } else { i }, if bottom { r - 1 - j } else { j }, r);
+                    // (in steps of 4, so a faint change in the glow isn't a new picture)
+                    let ch = |s: u32| (((c >> s) & 0xfc) as f32 * a) as u8;
+                    out.extend_from_slice(&[ch(0), ch(8), ch(16), (a * 255.0) as u8]);
+                }
+                ([x - vx, y - vy, w, h], out)
+            })
+            .collect()
     }
 }
 
@@ -1515,4 +1675,32 @@ fn gradient(painter: &egui::Painter, r: Rect, stops: &[(f32, u8)]) {
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_are_round_and_alike() {
+        let c = Corners { video: [100, 50, 200, 120], round: [12, 0] };
+        let parts = c.parts();
+        assert_eq!(parts, vec![[100, 50, 12, 12], [288, 50, 12, 12]]);
+        // cut only in the top corners, the same on both sides
+        let holes = c.holes();
+        assert!(holes.iter().all(|h| h[3] <= 12 && (h[2] <= 12 || h[0] >= 188)));
+        let cut = |left: bool| holes.iter().filter(|h| (h[0] == 0) == left).map(|h| h[2] - h[0]).sum::<i32>();
+        assert_eq!(cut(true), cut(false));
+        assert!(cut(true) > 12);
+        // a white page: opaque in the corner itself, gone where the video is
+        let page = vec![vec![0x00ff_ffff; 144]; 2];
+        let pics = c.pictures(&page);
+        assert_eq!(pics[0].0, [0, 0, 12, 12]);
+        assert_eq!(pics[1].0, [188, 0, 12, 12]);
+        let alpha = |p: usize, x: usize, y: usize| pics[p].1[(y * 12 + x) * 4 + 3];
+        assert_eq!((alpha(0, 0, 0), alpha(0, 11, 11)), (255, 0));
+        assert_eq!((alpha(1, 11, 0), alpha(1, 0, 11)), (255, 0));
+        // the edge is soft
+        assert!((0..12).any(|x| (1..255).contains(&alpha(0, x, 1))));
+    }
 }

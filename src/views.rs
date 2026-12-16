@@ -30,6 +30,7 @@ impl App {
         }
         let mut acts: Vec<Act> = vec![];
         self.video_rect = None;
+        self.video_round = [0.0; 2];
         let page = std::mem::replace(&mut self.page, Page::Home);
         let mut page = page;
         if self.fullscreen && matches!(page, Page::Watch) {
@@ -107,7 +108,7 @@ impl App {
 
     /// The color the page is tinted with: the playing video's, else YouTube red.
     pub fn page_tint(&mut self) -> Color32 {
-        let id = self.now.as_ref().map(|n| n.video.id.clone()).filter(|_| self.settings.ambient);
+        let id = self.now.as_ref().filter(|n| self.settings.ambient && n.video.on_youtube()).map(|n| n.video.id.clone());
         id.and_then(|id| self.images.glow(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))).map(|g| g.tint).unwrap_or(self.pal.accent)
     }
 
@@ -1723,7 +1724,7 @@ impl App {
         });
     }
 
-    fn downloads_page(&mut self, ui: &mut Ui, _acts: &mut Vec<Act>) {
+    fn downloads_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let dir = self.settings.downloads();
         let mut clear = false;
@@ -1755,11 +1756,11 @@ impl App {
                     if let Some(f) = &d.done {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("{}  Saved", icon::CHECK)).color(theme::hex(0x2ba640)));
+                            if ui.link("Play").clicked() {
+                                acts.push(Act::Play(Video { title: d.title.clone(), ..Video::from_file(f) }, None, None));
+                            }
                             if ui.link("Show in folder").clicked() {
                                 tools::show_in_folder(f);
-                            }
-                            if ui.link("Open").clicked() {
-                                let _ = open::that(f);
                             }
                         });
                     } else if let Some(e) = &d.error {
@@ -1787,12 +1788,15 @@ impl App {
                     let meta = format!("{} • {} • {}", f.ext.to_uppercase(), human_size(f.size), f.when);
                     ui.painter().text(pos2(r.left() + 46.0, r.top() + 26.0), Align2::LEFT_TOP, meta, font(12.5), p.dim);
                     let sr = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), vec2(36.0, 36.0));
+                    let or = sr.translate(vec2(-40.0, 0.0));
                     if icon_button(ui, sr, icon::FOLDER, 15.0, p, "Show in folder").clicked() {
                         tools::show_in_folder(&f.path);
-                    } else if resp.clicked() {
+                    } else if icon_button(ui, or, icon::EXPAND, 15.0, p, "Open in your default player").clicked() {
                         let _ = open::that(&f.path);
+                    } else if resp.clicked() {
+                        acts.push(Act::Play(Video::from_file(&f.path), None, None));
                     }
-                    resp.on_hover_text("Open");
+                    resp.on_hover_text("Play");
                 }
             }
         });
@@ -1874,6 +1878,7 @@ impl App {
                     ui.checkbox(&mut s.captions, "Show captions when available");
                     ui.checkbox(&mut s.wheel_volume, "Mouse wheel over the video changes volume");
                     ui.checkbox(&mut s.miniplayer, "Keep playing in a mini player when you browse");
+                    ui.checkbox(&mut s.shrink_video, "Shrink the video while you read the comments");
                     ui.checkbox(&mut s.theater, "Theater mode (wide player, press T)");
                     ui.horizontal(|ui| {
                         ui.label("Volume");

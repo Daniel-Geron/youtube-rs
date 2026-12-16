@@ -90,12 +90,12 @@ impl Media {
         let secs = len.max(0.0).round() as u64;
         let same = self.shown.as_ref().is_some_and(|(i, t, c, l)| i == id && t == title && c == channel && *l == secs);
         if !same {
-            let cover = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+            let cover = crate::yt::is_video_id(id).then(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
             let _ = self.controls.set_metadata(MediaMetadata {
                 title: Some(title),
                 artist: Some(channel),
                 album: None,
-                cover_url: Some(&cover),
+                cover_url: cover.as_deref(),
                 duration: (secs > 0).then(|| Duration::from_secs(secs)),
             });
             self.shown = Some((id.to_string(), title.to_string(), channel.to_string(), secs));

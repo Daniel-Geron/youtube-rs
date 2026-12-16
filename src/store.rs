@@ -63,6 +63,8 @@ pub struct Settings {
     #[serde(rename = "wheel_over_video_volume")]
     pub wheel_volume: bool,
     pub miniplayer: bool,
+    /// the video shrinks while you read the comments
+    pub shrink_video: bool,
     pub theater: bool,
     pub loop_video: bool,
     pub hwdec: bool,
@@ -119,6 +121,7 @@ impl Default for Settings {
             caption_lang: "en".into(),
             wheel_volume: false,
             miniplayer: true,
+            shrink_video: true,
             theater: false,
             loop_video: false,
             hwdec: true,

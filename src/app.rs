@@ -268,6 +268,15 @@ pub struct App {
     pub seek_tip: Option<egui::Rect>,
     pub overlay_origin: [i32; 2],
     pub overlay_video: bool,
+    /// the video's rounded corners: radius (points) at the top and the bottom, 0 for square
+    pub video_round: [f32; 2],
+    /// the corners to smooth, in pixels (see `place_video`), and how they look
+    pub corners: Option<crate::watch::Corners>,
+    /// the video's size in the last frame (pixels): no smoothing while it changes
+    pub corner_size: [i32; 2],
+    corner_parts: Vec<([i32; 4], Vec<u8>)>,
+    /// where the comments start in the watch page's column
+    pub comments_y: Option<f32>,
     /// the controls sit in the ambient glow: see-through, so it shows
     pub controls_in_glow: bool,
     /// this frame's backdrop tint (for soft edges painted in the page's own background)
@@ -382,6 +391,11 @@ impl App {
             seek_tip: None,
             overlay_origin: [0, 0],
             overlay_video: false,
+            video_round: [0.0; 2],
+            corners: None,
+            corner_size: [0, 0],
+            corner_parts: vec![],
+            comments_y: None,
             controls_in_glow: false,
             backdrop: None,
             glow_key: String::new(),
@@ -456,6 +470,12 @@ impl App {
                 "--section" => {
                     i += 1;
                     app.settings_section = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                // a video or audio file: plays it
+                a if std::path::Path::new(a).is_file() => {
+                    if let Ok(f) = std::path::absolute(a) {
+                        app.play(Video::from_file(&f), None, None);
+                    }
                 }
                 a if a.contains("youtu") => {
                     app.act(Act::Search(a.to_string()));
@@ -544,7 +564,7 @@ impl App {
     }
 
     fn brand_of(&mut self, id: &str) -> Option<Option<&Branding>> {
-        if !self.settings.dearrow_titles && !self.settings.dearrow_thumbs {
+        if !self.settings.dearrow_titles && !self.settings.dearrow_thumbs || id.starts_with("local-") {
             return None;
         }
         if !self.brand.contains_key(id) {
@@ -727,7 +747,7 @@ impl App {
         let wake = self.wake.clone();
         if let Some(p) = &mut self.player {
             let segs = p.snapshot(|s| s.segments.clone());
-            if let Err(e) = p.load(&id, start, &fmt, pref, &opts, segs, wake) {
+            if let Err(e) = p.load(&id, None, start, &fmt, pref, &opts, segs, wake) {
                 self.player_error = Some(e);
             }
             p.osd(if from_start { "From the start" } else { "Live" });
@@ -1029,7 +1049,7 @@ impl App {
     }
 
     pub fn play(&mut self, video: Video, start: Option<f64>, list: Option<String>) {
-        if !yt::is_video_id(&video.id) {
+        if !video.on_youtube() && video.file.is_none() {
             return;
         }
         if let Some(n) = self.now.as_ref().filter(|n| n.video.id != video.id) {
@@ -1085,7 +1105,9 @@ impl App {
             max_time: 0.0,
             liked: None,
         });
-        self.lib.add_history(&video);
+        if video.on_youtube() {
+            self.lib.add_history(&video);
+        }
         self.lib_dirty = true;
 
         // the player
@@ -1098,7 +1120,7 @@ impl App {
         let opts = self.player_opts();
         let wake = self.wake.clone();
         if let Some(p) = &mut self.player {
-            match p.load(&id, start, &fmt, pref, &opts, vec![], wake) {
+            match p.load(&id, video.file.as_deref(), start, &fmt, pref, &opts, vec![], wake) {
                 Ok(()) => {
                     self.player_error = None;
                     p.set("loop-file", json!(if self.settings.loop_video { "inf" } else { "no" }));
@@ -1110,6 +1132,9 @@ impl App {
             }
         }
 
+        if !video.on_youtube() {
+            return;
+        }
         // page data, dislikes, SponsorBlock segments
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let (i1, l1) = (id.clone(), list.clone());
@@ -2192,7 +2217,22 @@ impl backend::App for App {
         v
     }
 
+    fn corners(&mut self) -> Vec<[i32; 4]> {
+        self.corners.as_ref().map(|c| c.parts()).unwrap_or_default()
+    }
+
+    fn corner_pixels(&mut self, parts: Vec<Vec<u32>>) {
+        self.corner_parts = self.corners.take().map(|c| c.pictures(&parts)).unwrap_or_default();
+    }
+
     fn overlay_pixels(&mut self, parts: Vec<([i32; 4], Vec<u8>)>) {
+        let corners = std::mem::take(&mut self.corner_parts);
+        if parts.is_empty() {
+            if let Some(pl) = &mut self.player {
+                pl.set_overlays(corners);
+            }
+            return;
+        }
         let [ox, oy] = self.overlay_origin;
         if let Some(pl) = &mut self.player {
             pl.set_overlays(parts.into_iter().map(|([x, y, w, h], px)| ([x - ox, y - oy, w, h], px)).collect());

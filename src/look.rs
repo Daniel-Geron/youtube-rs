@@ -16,6 +16,7 @@ fn grid(painter: &Painter, area: Rect, nx: usize, ny: usize, hole: Rect, at: imp
 }
 
 /// A mesh over the grid lines `xs` × `ys`, colored per vertex; cells inside `hole` are skipped.
+/// (Not the ones in its corners: those are round.)
 fn grid_at(painter: &Painter, xs: &[f32], ys: &[f32], hole: Rect, mut at: impl FnMut(Pos2) -> ([f32; 3], f32)) {
     let mut mesh = Mesh::default();
     for y in ys {
@@ -26,12 +27,13 @@ fn grid_at(painter: &Painter, xs: &[f32], ys: &[f32], hole: Rect, mut at: impl F
         }
     }
     let row = xs.len() as u32;
+    let (wide, tall) = (hole.shrink2(egui::vec2(0.0, crate::watch::ROUND)), hole.shrink2(egui::vec2(crate::watch::ROUND, 0.0)));
     for j in 0..ys.len().saturating_sub(1) as u32 {
         for i in 0..row.saturating_sub(1) {
             let k = j * row + i;
             // cells the opaque player covers would be painted over anyway
             let (p0, p1) = (mesh.vertices[k as usize].pos, mesh.vertices[(k + row + 1) as usize].pos);
-            if hole.contains(p0) && hole.contains(p1) {
+            if [wide, tall].iter().any(|h| h.contains(p0) && h.contains(p1)) {
                 continue;
             }
             mesh.indices.extend_from_slice(&[k, k + 1, k + row, k + 1, k + row + 1, k + row]);

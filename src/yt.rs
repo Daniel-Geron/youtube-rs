@@ -114,6 +114,9 @@ pub struct Video {
     pub avatar: String,
     #[serde(skip)]
     pub snippet: String,
+    /// play this file instead of the stream (a download)
+    #[serde(skip)]
+    pub file: Option<std::path::PathBuf>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -121,6 +124,28 @@ fn is_zero(n: &u8) -> bool {
 }
 
 impl Video {
+    /// The video in a media file: our downloads (and yt-dlp's) have the video's id in their
+    /// name, "Title [id].mp4", so they get its page too; any other file gets an id of its own.
+    pub fn from_file(path: &std::path::Path) -> Video {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let known = name.strip_suffix(']').and_then(|n| n.rsplit_once('[')).filter(|(_, id)| is_video_id(id));
+        let (title, id) = match known {
+            Some((t, id)) => (t.trim().to_string(), id.to_string()),
+            None => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                path.hash(&mut h);
+                (name.clone(), format!("local-{:016x}", h.finish()))
+            }
+        };
+        Video { id, title, file: Some(path.to_path_buf()), ..Default::default() }
+    }
+
+    /// False for a file that isn't known to be from YouTube: there's nothing to look up.
+    pub fn on_youtube(&self) -> bool {
+        is_video_id(&self.id)
+    }
+
     pub fn thumb_url(&self) -> String {
         format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id)
     }
@@ -438,6 +463,7 @@ fn video_renderer(r: &Value) -> Option<Video> {
         feedback: None,
         avatar: last_thumb(find(r, "channelThumbnailWithLinkRenderer").and_then(|c| c.get("thumbnail"))),
         snippet: r.pointer("/detailedMetadataSnippets/0/snippetText").or_else(|| r.get("descriptionSnippet")).map(text).unwrap_or_default(),
+        file: None,
     })
 }
 
@@ -1247,6 +1273,17 @@ pub fn parse_link(input: &str) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_know_their_video() {
+        let v = |p: &str| Video::from_file(std::path::Path::new(p));
+        let a = v(r"C:\d\Me at the zoo [4K] [jNQXAC9IVRw].mp4");
+        assert_eq!((a.id.as_str(), a.title.as_str()), ("jNQXAC9IVRw", "Me at the zoo [4K]"));
+        let b = v(r"C:\d\holiday [2024].mp4");
+        assert_eq!(b.title, "holiday [2024]");
+        assert!(a.on_youtube() && !b.on_youtube());
+        assert_ne!(b.id, v(r"C:\e\holiday [2024].mp4").id);
+    }
 
     #[test]
     fn cookies_only_for_youtube() {

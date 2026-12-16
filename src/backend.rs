@@ -23,6 +23,12 @@ pub trait App {
     /// Those parts: where (pixels in the window: x, y, w, h) and premultiplied BGRA. Called
     /// after every painted frame, with nothing when no part was wanted.
     fn overlay_pixels(&mut self, _parts: Vec<([i32; 4], Vec<u8>)>) {}
+    /// Parts of the window (pixels: x, y, w, h) whose drawn pixels are wanted back as they are.
+    fn corners(&mut self) -> Vec<[i32; 4]> {
+        vec![]
+    }
+    /// Those parts' pixels (0RGB). Called before `overlay_pixels`.
+    fn corner_pixels(&mut self, _parts: Vec<Vec<u32>>) {}
 }
 
 enum UserEvent {
@@ -242,6 +248,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
                         }
                     }
                     raster_time = t1.elapsed();
+                    let at = |x: i32, y: i32| if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h { buf[y as usize * w + x as usize] } else { self.clear_color };
+                    let corners = app.corners().into_iter().map(|[x, y, cw, ch]| (y..y + ch).flat_map(|y| (x..x + cw).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect()).collect();
+                    app.corner_pixels(corners);
                     if SHOW_ALL.swap(false, std::sync::atomic::Ordering::Relaxed) || self.drawn.shown.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                         self.drawn.shown = Some(Instant::now());
                         let _ = buf.present();
