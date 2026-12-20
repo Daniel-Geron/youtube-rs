@@ -65,6 +65,8 @@ pub struct Settings {
     pub miniplayer: bool,
     /// the video shrinks while you read the comments
     pub shrink_video: bool,
+    /// the player's clock counts down (time left) instead of up
+    pub time_left: bool,
     pub theater: bool,
     pub loop_video: bool,
     pub hwdec: bool,
@@ -122,6 +124,7 @@ impl Default for Settings {
             wheel_volume: false,
             miniplayer: true,
             shrink_video: true,
+            time_left: false,
             theater: false,
             loop_video: false,
             hwdec: true,

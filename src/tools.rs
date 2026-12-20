@@ -100,15 +100,55 @@ pub enum Format {
     Mp4,
 }
 
+/// Stops a running download.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        // (yt-dlp and the ffmpeg it started; the number is cleared before the process is let
+        // go of, so it can't be another program's by now)
+        if let Some(pid) = *self.pid.lock().unwrap() {
+            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).status();
+        }
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A file yt-dlp leaves behind when it's stopped halfway: "Title [id].f137.mp4.part"…, never
+/// a finished "Title [id].mp4".
+fn is_leftover(name: &str, id: &str) -> bool {
+    let Some((_, rest)) = name.rsplit_once(&format!("[{id}].")) else { return false };
+    let stream = rest.strip_prefix('f').and_then(|r| r.split_once('.')).is_some_and(|(n, _)| n.starts_with(|c: char| c.is_ascii_digit()));
+    stream || rest.ends_with(".part") || rest.ends_with(".ytdl") || rest.contains(".part-Frag") || rest.starts_with("temp.")
+}
+
+fn remove_leftovers(dir: &Path, id: &str) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_str().is_some_and(|n| is_leftover(n, id)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 pub enum DlEvent {
-    Progress(u64, f32),
+    /// done (0..1), and "4.2 MiB/s, 0:12 left"
+    Progress(u64, f32, String),
     Converting(u64),
     Done(u64, PathBuf),
     Failed(u64, String),
 }
 
 /// Downloads a video with yt-dlp, like the MP3/MP4 button from the browser userscript.
-pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlEvent>, wake: impl Fn() + Send + 'static) {
+#[allow(clippy::too_many_arguments)]
+pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, cancel: Cancel, tx: Sender<DlEvent>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let send = |e: DlEvent| {
             let _ = tx.send(e);
@@ -139,7 +179,7 @@ pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlE
             "--encoding",
             "utf-8",
             "--progress-template",
-            "download:PROGRESS %(progress._percent_str)s",
+            "download:PROGRESS %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
             "--print",
             "after_move:FILE %(filepath)s",
             "-P",
@@ -150,6 +190,10 @@ pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlE
             Ok(c) => c,
             Err(e) => return send(DlEvent::Failed(job, e.to_string())),
         };
+        *cancel.pid.lock().unwrap() = Some(child.id());
+        if cancel.asked() {
+            cancel.cancel(); // asked for while it started
+        }
         let stderr = child.stderr.take();
         let errs = std::thread::spawn(move || {
             use std::io::BufRead;
@@ -170,10 +214,13 @@ pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlE
             for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                 let line = line.trim();
                 if let Some(p) = line.strip_prefix("PROGRESS") {
-                    let pct = p.trim().trim_end_matches('%').trim().parse::<f32>().unwrap_or(0.0);
+                    let mut parts = p.split('|').map(str::trim);
+                    let pct = parts.next().unwrap_or("").trim_end_matches('%').trim().parse::<f32>().unwrap_or(0.0);
                     if (pct - last_pct).abs() >= 0.5 {
                         last_pct = pct;
-                        send(DlEvent::Progress(job, pct / 100.0));
+                        let known = |s: Option<&str>| s.filter(|s| !s.is_empty() && !s.contains("Unknown") && !s.contains("NA")).map(str::to_string);
+                        let (speed, eta) = (known(parts.next()).map(|s| s.replace("iB/s", "B/s").replace("MB", " MB").replace("KB", " KB").replace("GB", " GB")), known(parts.next()).map(|t| format!("{} left", t.strip_prefix("00:").map(|s| format!("0:{s}")).unwrap_or(t))));
+                        send(DlEvent::Progress(job, pct / 100.0, [speed, eta].into_iter().flatten().collect::<Vec<_>>().join(" • ")));
                     }
                 } else if line.starts_with("[ExtractAudio]") || line.starts_with("[Merger]") {
                     send(DlEvent::Converting(job));
@@ -182,8 +229,13 @@ pub fn download(job: u64, url: String, fmt: Format, dir: PathBuf, tx: Sender<DlE
                 }
             }
         }
+        *cancel.pid.lock().unwrap() = None;
         let status = child.wait();
         let errors = errs.join().unwrap_or_default();
+        if cancel.asked() && file.is_none() {
+            remove_leftovers(&dir, &id);
+            return;
+        }
         match (status, file) {
             (Ok(s), Some(f)) if s.success() => send(DlEvent::Done(job, f)),
             _ => {
@@ -238,4 +290,20 @@ pub fn subscriptions_from_browser(browser: &str) -> Result<Vec<(String, String)>
         return Err("No subscriptions found. Make sure you're signed in to YouTube in that browser.".into());
     }
     Ok(subs)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_leftovers_are_removed() {
+        let left = |n| super::is_leftover(n, "aqz-KE-bpKQ");
+        assert!(left("Big [aqz-KE-bpKQ].f137.mp4.part"));
+        assert!(left("Big [aqz-KE-bpKQ].f140.m4a"));
+        assert!(left("Big [aqz-KE-bpKQ].webm.ytdl"));
+        assert!(left("Big [aqz-KE-bpKQ].temp.mp4"));
+        assert!(!left("Big [aqz-KE-bpKQ].mp4"));
+        assert!(!left("Big [aqz-KE-bpKQ].flac"));
+        assert!(!left("Other [jNQXAC9IVRw].f137.mp4.part"));
+        assert!(!left("notes.part"));
+    }
 }

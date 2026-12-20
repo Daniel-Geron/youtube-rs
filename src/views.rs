@@ -1,7 +1,7 @@
 //! Drawing: the frame (top bar, sidebar), video cards and lists, and every page except the
 //! watch page (see `watch.rs`).
 
-use crate::app::{Act, App, ChannelPage, FEED_HISTORY, FEED_PLAYLISTS, Page, PlaylistPage, SearchPage};
+use crate::app::{Act, App, ChannelPage, FEED_HISTORY, FEED_PLAYLISTS, Page, PlaylistPage, SearchPage, Undo};
 use crate::bidi;
 use crate::ext::{Category, SegAction};
 use crate::feed;
@@ -92,12 +92,17 @@ impl App {
             // top bar last, so the suggestions drop-down is above the page
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(top).id_salt("top"));
             self.topbar(&mut c, &page, &mut acts);
+            if can_side {
+                self.drawer = false;
+            }
+            self.drawer(ui, Rect::from_min_max(pos2(full.left(), top.bottom()), full.max), &page, &mut acts);
         }
         self.page = page;
         if !matches!(self.page, Page::Watch) {
             self.miniplayer(ui, &mut acts);
         }
-        self.toasts(ui);
+        self.toasts(ui, &mut acts);
+        self.shortcuts(ui);
         for a in acts {
             self.act(a);
         }
@@ -125,9 +130,11 @@ impl App {
         let mr = Rect::from_center_size(pos2(x + 18.0, cy), vec2(38.0, 38.0));
         controls.push(mr);
         if icon_button(ui, mr, icon::LIST, 17.0, p, "Menu").clicked() {
-            self.sidebar_open = !self.sidebar_open;
-            if matches!(page, Page::Watch) {
-                acts.push(Act::Go(Page::Home));
+            // no room beside the video or in a narrow window: over the page instead
+            if matches!(page, Page::Watch) || r.width() < 900.0 {
+                self.drawer = !self.drawer;
+            } else {
+                self.sidebar_open = !self.sidebar_open;
             }
         }
         x += 44.0;
@@ -312,12 +319,31 @@ impl App {
         child.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         child.style_mut().visuals.widgets.hovered.bg_stroke = Stroke::NONE;
         child.style_mut().visuals.selection.stroke = Stroke::NONE;
+        // suggestions (or recent searches): ↑ / ↓ pick one, Enter searches it
+        let recent = self.search_text.trim().is_empty();
+        let list: Vec<String> = match (focused, recent) {
+            (false, _) => vec![],
+            (_, true) => self.lib.searches.iter().take(10).cloned().collect(),
+            _ => self.suggestions.clone(),
+        };
+        if list.is_empty() {
+            self.sugg_sel = None;
+        } else {
+            let n = list.len();
+            let (up, down) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
+            if down {
+                self.sugg_sel = Some(self.sugg_sel.map_or(0, |s| (s + 1) % n));
+            } else if up {
+                self.sugg_sel = Some(self.sugg_sel.map_or(n - 1, |s| (s + n - 1) % n));
+            }
+        }
         let before = self.search_text.clone();
         let te = bidi::text_edit(&mut child, &mut self.search_text, font(15.5), false, "search", |t| {
             t.id(Id::new("search-box")).hint_text("Search or paste a YouTube link").frame(egui::Frame::NONE).desired_width(f32::INFINITY).vertical_align(egui::Align::Center)
         });
         if self.search_text != before {
             self.sugg_at = std::time::Instant::now();
+            self.sugg_sel = None;
         }
         if self.search_focus {
             // like a browser's address bar: focusing selects what's there, so typing replaces it
@@ -338,31 +364,41 @@ impl App {
             }
         }
         let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (enter || ir.clicked()) && !self.search_text.trim().is_empty() {
+        if let Some(s) = self.sugg_sel.take_if(|_| enter).and_then(|i| list.get(i).cloned()) {
+            self.search_text = s.clone();
+            acts.push(Act::Search(s));
+        } else if (enter || ir.clicked()) && !self.search_text.trim().is_empty() {
             acts.push(Act::Search(self.search_text.clone()));
             ui.memory_mut(|m| m.surrender_focus(Id::new("search-box")));
         }
-        // suggestions (or recent searches)
         if focused {
-            let list: Vec<String> = if self.search_text.trim().is_empty() {
-                self.lib.searches.iter().take(10).cloned().collect()
-            } else {
-                self.suggestions.clone()
-            };
-            let recent = self.search_text.trim().is_empty();
             if !list.is_empty() {
                 let lw = sbox.width();
                 egui::Area::new(Id::new("suggest")).order(egui::Order::Foreground).fixed_pos(pos2(sbox.left(), sbox.bottom() + 6.0)).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(egui::Margin::symmetric(0, 8)).show(ui, |ui| {
                         ui.set_width(lw);
-                        for s in list {
+                        for (i, s) in list.into_iter().enumerate() {
                             let (rr, resp) = ui.allocate_exact_size(vec2(lw, 36.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rr, 0.0, p.hover);
+                            let hover = ui.rect_contains_pointer(rr);
+                            if hover || self.sugg_sel == Some(i) {
+                                ui.painter().rect_filled(rr, 0.0, if self.sugg_sel == Some(i) { p.line } else { p.hover });
                             }
                             ui.painter().text(pos2(rr.left() + 20.0, rr.center().y), Align2::CENTER_CENTER, if recent { icon::HISTORY } else { icon::SEARCH }, icon_font(14.0), p.dim);
-                            let g = bidi::galley(ui.painter(), &s, bold(15.0), p.text, rr.width() - 60.0, 1);
-                            ui.painter().galley(pos2(rr.left() + 44.0, rr.center().y - g.size().y / 2.0), g, p.text);
+                            let g = bidi::galley(ui.painter(), &s, bold(15.0), p.text, rr.width() - 60.0 - if recent { 34.0 } else { 0.0 }, 1);
+                            ui.painter().galley(pos2(bidi::draw_x(&g, rr.left() + 44.0, rr.right() - 44.0), rr.center().y - g.size().y / 2.0), g, p.text);
+                            if recent && hover {
+                                let xr = Rect::from_center_size(pos2(rr.right() - 24.0, rr.center().y), vec2(28.0, 28.0));
+                                let x = ui.interact(xr, Id::new(("forget-search", &s)), Sense::click());
+                                ui.painter().text(xr.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(11.0), if x.hovered() { p.text } else { p.dim });
+                                if x.is_pointer_button_down_on() || x.clicked() {
+                                    self.lib.searches.retain(|q| *q != s);
+                                    self.lib_dirty = true;
+                                    self.sugg_sel = None;
+                                    self.search_focus = true; // (the press took it)
+                                    continue;
+                                }
+                                x.on_hover_text("Remove from your searches");
+                            }
                             // a press (not click): the text box loses focus on mouse down
                             if resp.is_pointer_button_down_on() || resp.clicked() {
                                 self.search_text = s.clone();
@@ -514,11 +550,125 @@ impl App {
         }
     }
 
-    fn toasts(&mut self, ui: &mut Ui) {
+    /// The sidebar, slid in over the page.
+    fn drawer(&mut self, ui: &mut Ui, r: Rect, page: &Page, acts: &mut Vec<Act>) {
+        let open = ui.ctx().animate_bool_with_time_and_easing(Id::new("drawer-open"), self.drawer, 0.18, egui::emath::easing::cubic_out);
+        if open <= 0.0 {
+            return;
+        }
+        let p = self.pal;
+        let before = acts.len();
+        let size = vec2(SIDE_W + 8.0, r.height());
+        let at = pos2(r.left() - size.x * (1.0 - open), r.top());
+        egui::Area::new(Id::new("drawer")).order(egui::Order::Foreground).constrain(false).fixed_pos(at).show(ui.ctx(), |ui| {
+            let (all, _) = ui.allocate_exact_size(size, Sense::click());
+            ui.painter().rect_filled(all, 0.0, p.bg);
+            ui.painter().vline(all.right() - 0.5, all.y_range(), Stroke::new(1.0, p.line));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(all.min, vec2(SIDE_W, all.height()))).id_salt("drawer-side"));
+            self.sidebar(&mut c, page, acts);
+        });
+        // picking something or clicking beside it closes it (the menu button does that itself)
+        let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| r.contains(pos) && pos.x > at.x + size.x));
+        if acts.len() > before || outside {
+            self.drawer = false;
+        }
+    }
+
+    /// The keyboard shortcuts, over everything (`?`).
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        if !self.show_keys {
+            return;
+        }
+        let p = self.pal;
+        let screen = ui.ctx().content_rect();
+        let two = screen.width() >= 900.0;
+        let area = egui::Area::new(Id::new("shortcuts")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(20).show(ui, |ui| {
+                let w = if two { 760.0 } else { (screen.width() - 80.0).min(400.0) };
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Keyboard shortcuts").font(bold(20.0)).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        if icon_button(ui, r, icon::CLOSE, 13.0, p, "Close (Esc)").clicked() {
+                            self.show_keys = false;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                // (as tall as it needs to be: an area measures its content before it has room)
+                let room = (screen.height() - 180.0).max(120.0);
+                egui::ScrollArea::vertical().id_salt("shortcuts-scroll").max_height(room).min_scrolled_height(room).show(ui, |ui| {
+                    let list = |ui: &mut Ui, keys: &[(&str, &str)]| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        for (k, d) in keys {
+                            shortcut_row(ui, p, k, d, 150.0);
+                        }
+                    };
+                    if two {
+                        ui.horizontal_top(|ui| {
+                            let (a, b) = SHORTCUTS.split_at(SHORTCUTS.len().div_ceil(2));
+                            for half in [a, b] {
+                                ui.vertical(|ui| {
+                                    ui.set_width(w / 2.0 - 8.0);
+                                    list(ui, half);
+                                });
+                            }
+                        });
+                    } else {
+                        list(ui, SHORTCUTS);
+                    }
+                });
+            });
+        });
+        let r = area.response.rect;
+        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !r.contains(pos))) {
+            self.show_keys = false;
+        }
+    }
+
+    /// Page Up / Page Down, Home / End and the arrows scroll the page (call inside its scroll
+    /// area). While a video is open the arrows and Home are the player's.
+    pub fn scroll_keys(&self, ui: &Ui) {
+        let ctx = ui.ctx();
+        if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) || self.show_keys {
+            return;
+        }
+        let page = ui.clip_rect().height() * 0.9;
+        let dy: f32 = ui.input_mut(|i| {
+            [(egui::Key::PageDown, -page), (egui::Key::PageUp, page), (egui::Key::End, -1e7), (egui::Key::Home, 1e7), (egui::Key::ArrowDown, -90.0), (egui::Key::ArrowUp, 90.0)]
+                .into_iter()
+                .filter(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k))
+                .map(|(_, d)| d)
+                .sum()
+        });
+        if dy != 0.0 {
+            ui.scroll_with_delta(vec2(0.0, dy));
+        }
+    }
+
+    /// "Watch later" on a thumbnail under the mouse.
+    fn later_button(&mut self, ui: &mut Ui, th: Rect, v: &Video, acts: &mut Vec<Act>) {
+        if !v.on_youtube() || !ui.rect_contains_pointer(th) {
+            return;
+        }
+        let saved = self.lib.watch_later.iter().any(|w| w.id == v.id);
+        let r = Rect::from_min_size(pos2(th.right() - 38.0, th.top() + 6.0), vec2(32.0, 32.0));
+        let resp = ui.interact(r, Id::new(("later", &v.id, th.min.x as i32, th.min.y as i32)), Sense::click());
+        ui.painter().rect_filled(r, 8.0, Color32::from_black_alpha(if resp.hovered() { 235 } else { 175 }));
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, if saved { icon::CHECK } else { icon::CLOCK }, icon_font(15.0), Color32::WHITE);
+        if resp.on_hover_text(if saved { "Remove from Watch later" } else { "Save to Watch later" }).clicked() {
+            acts.push(Act::ToggleWatchLater(v.clone()));
+        }
+    }
+
+    fn toasts(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let Some((msg, at)) = &self.toast else { return };
         let age = at.elapsed().as_secs_f32();
-        if age > 3.0 {
+        let (secs, undo) = (self.toast_secs(), self.undo.is_some());
+        if age > secs {
             self.toast = None;
+            self.undo = None;
             return;
         }
         // rises in, fades out at the end
@@ -526,13 +676,26 @@ impl App {
         let screen = ui.ctx().content_rect();
         let p = self.pal;
         let rise = appear(ui, Id::new("toast").with(&msg), 0.22);
-        let out = ((3.0 - age) / 0.3).clamp(0.0, 1.0);
-        ui.ctx().request_repaint();
-        egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::LEFT_BOTTOM, vec2(20.0, -20.0 + 16.0 * (1.0 - rise))).interactable(false).show(ui.ctx(), |ui| {
+        let out = ((secs - age) / 0.3).clamp(0.0, 1.0);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32((secs - 0.3 - age).max(0.0)));
+        egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::LEFT_BOTTOM, vec2(20.0, -20.0 + 16.0 * (1.0 - rise))).interactable(undo).show(ui.ctx(), |ui| {
             ui.multiply_opacity(rise * out);
             egui::Frame::new().fill(if p.dark { theme::hex(0xf1f1f1) } else { theme::hex(0x0f0f0f) }).corner_radius(8).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.set_max_width((screen.width() - 40.0).min(520.0));
-                ui.label(egui::RichText::new(msg).color(if p.dark { theme::hex(0x0f0f0f) } else { theme::hex(0xf1f1f1) }).font(font(14.0)));
+                let fg = if p.dark { theme::hex(0x0f0f0f) } else { theme::hex(0xf1f1f1) };
+                let text = egui::RichText::new(msg).color(fg).font(font(14.0));
+                if !undo {
+                    ui.label(text);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(text).selectable(false));
+                    ui.add_space(14.0);
+                    let link = if p.dark { theme::hex(0x065fd4) } else { theme::hex(0x3ea6ff) };
+                    if ui.add(egui::Button::new(egui::RichText::new("Undo").font(bold(14.0)).color(link)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        acts.push(Act::Undo);
+                    }
+                });
             });
         });
     }
@@ -683,6 +846,7 @@ impl App {
             self.prefetch(&v.id);
         }
         self.thumb(ui, th, v, 12);
+        self.later_button(ui, th, v, acts);
         let avatar = self.sub_avatar(&v.channel_id);
         let mut tx = r.left();
         if let Some(a) = &avatar {
@@ -701,6 +865,7 @@ impl App {
         }
         let g = bidi::galley(ui.painter(), &title, bold(15.5), p.text, tw, 2);
         let gh = g.size().y;
+        full_title(ui, Rect::from_min_size(pos2(tx, th.bottom() + 12.0), vec2(tw, gh)), &g, &title, resp.id);
         ui.painter().galley(pos2(bidi::draw_x(&g, tx, r.right()), th.bottom() + 12.0), g, p.text);
         let mut y = th.bottom() + 16.0 + gh;
         let cr = Rect::from_min_size(pos2(tx, y), bidi::galley(ui.painter(), &v.channel, font(13.5), p.dim, tw, 1).size());
@@ -737,6 +902,9 @@ impl App {
         }
         let th = Rect::from_min_size(r.min, vec2(thumb_w, th_h));
         self.thumb(ui, th, v, if compact { 8 } else { 12 });
+        if thumb_w >= 160.0 {
+            self.later_button(ui, th, v, acts);
+        }
         let tx = th.right() + if compact { 10.0 } else { 16.0 };
         let tw = (r.right() - tx - if extra.is_some() { 40.0 } else { 6.0 }).max(40.0);
         let title = self.title_of(v).into_owned();
@@ -744,6 +912,7 @@ impl App {
         let channel = if ui.is_rect_visible(r) { self.channel_of(v) } else { v.channel.clone() };
         let g = bidi::galley(ui.painter(), &title, bold(if compact { 14.0 } else { 17.0 }), p.text, tw, 2);
         let gh = g.size().y;
+        full_title(ui, Rect::from_min_size(pos2(tx, r.top()), vec2(tw, gh)), &g, &title, resp.id);
         ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top()), g, p.text);
         let mut y = r.top() + gh + 4.0;
         let small = font(if compact { 12.5 } else { 13.0 });
@@ -858,6 +1027,7 @@ impl App {
         let shelf_h = if n_shorts == 0 { 0.0 } else { 56.0 + short_w * 16.0 / 9.0 + 102.0 };
         let mut near_end = false;
         egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            self.scroll_keys(ui);
             let top = ui.cursor().top();
             ui.horizontal(|ui| {
                 ui.add_space(pad);
@@ -1115,6 +1285,7 @@ impl App {
         let has_more = s.page.cont.is_some();
         let mut near_end = false;
         egui::ScrollArea::vertical().id_salt(("search", &s.query, s.filter.label())).auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            self.scroll_keys(ui);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad);
@@ -1137,9 +1308,16 @@ impl App {
                 });
                 return;
             }
-            if let Some(e) = &s.error {
-                ui.add_space(60.0);
-                ui.vertical_centered(|ui| ui.label(egui::RichText::new(e).color(p.dim)));
+            if let Some(e) = s.error.clone() {
+                if failed_note(ui, p, icon::SEARCH, "Couldn't search", &e) {
+                    s.error = None;
+                    s.loading = false;
+                }
+                return;
+            }
+            if items.is_empty() && s.seq != 0 && !has_more {
+                let more = if s.filter == SearchFilter::All { "Check the spelling, or try other words." } else { "Try other words, or another filter." };
+                centered_note(ui, p, icon::SEARCH, "No results", more);
                 return;
             }
             let max_w = (ui.available_width() - pad * 2.0).min(1100.0);
@@ -1210,8 +1388,11 @@ impl App {
     fn channel_page(&mut self, ui: &mut Ui, ch: &mut ChannelPage, acts: &mut Vec<Act>) {
         let p = self.pal;
         if ch.data.is_none() {
-            if let Some(e) = &ch.error {
-                centered_note(ui, p, icon::SUBS, "Couldn't open this channel", e);
+            if let Some(e) = ch.error.clone() {
+                if failed_note(ui, p, icon::SUBS, "Couldn't open this channel", &e) {
+                    ch.error = None;
+                    ch.loading = false;
+                }
             } else {
                 ui.add_space(80.0);
                 ui.vertical_centered(|ui| ui.spinner());
@@ -1305,6 +1486,7 @@ impl App {
         let near_end = if tab == ChannelTab::Playlists {
             let mut near = false;
             egui::ScrollArea::vertical().id_salt(("ch-pl", &info.id)).auto_shrink([false, false]).show(ui, |ui| {
+                self.scroll_keys(ui);
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
                     ui.vertical(|ui| {
@@ -1375,18 +1557,29 @@ impl App {
     fn playlist_page(&mut self, ui: &mut Ui, pl: &mut PlaylistPage, acts: &mut Vec<Act>) {
         let p = self.pal;
         let Some(data) = &pl.data else {
-            if let Some(e) = &pl.error {
-                centered_note(ui, p, icon::LIST, "Couldn't open this playlist", e);
+            if let Some(e) = pl.error.clone() {
+                if failed_note(ui, p, icon::LIST, "Couldn't open this playlist", &e) {
+                    pl.error = None;
+                    pl.loading = false;
+                }
             } else {
-                ui.add_space(80.0);
-                ui.vertical_centered(|ui| ui.spinner());
+                // shaped like the playlist on its way: its card and its videos
+                let full = ui.available_rect_before_wrap();
+                let wide = full.width() >= 1000.0;
+                if wide {
+                    let panel = Rect::from_min_size(full.min + vec2(24.0, 20.0), vec2(380.0, (full.height() - 40.0).max(200.0)));
+                    ui.painter().rect_filled(panel, 18.0, skeleton(ui, p));
+                }
+                let left = if wide { 458.0 } else { 54.0 };
+                let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(full.min + vec2(left, 20.0), full.max - vec2(28.0, 0.0))));
+                skeleton_rows(&mut c, p, 200.0, 6);
             }
             return;
         };
         let videos: Vec<Video> = data.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.clone()) } else { None }).filter(|v| self.show_video(v, false)).collect();
         let (title, channel, desc, id) = (data.title.clone(), data.channel.clone(), data.description.clone(), pl.id.clone());
         let has_more = data.page.cont.is_some();
-        let count = format!("{channel}{}{} videos", if channel.is_empty() { "" } else { " • " }, videos.len());
+        let count = format!("{channel}{}{}{}", if channel.is_empty() { "" } else { " • " }, plural(videos.len(), "video"), if has_more { "+" } else { "" });
         let mut near_end = false;
         let full = ui.available_rect_before_wrap();
         if full.width() >= 1000.0 {
@@ -1415,12 +1608,14 @@ impl App {
             let list = Rect::from_min_max(pos2(panel.right() + 24.0, full.top()), pos2(full.right() - 12.0, full.bottom()));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt("pl-list"));
             egui::ScrollArea::vertical().id_salt(("pl", &id)).auto_shrink([false, false]).show(&mut c, |ui| {
+                self.scroll_keys(ui);
                 ui.add_space(20.0);
                 ui.set_width((list.width() - 16.0).min(1000.0));
                 near_end = self.playlist_rows(ui, &videos, &id, has_more, acts);
             });
         } else {
             egui::ScrollArea::vertical().id_salt(("pl", &id)).auto_shrink([false, false]).show(ui, |ui| {
+                self.scroll_keys(ui);
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
                     ui.vertical(|ui| {
@@ -1504,6 +1699,7 @@ impl App {
         let mut remove = None;
         let mut clear = false;
         list_page(ui, "history", |ui| {
+            self.scroll_keys(ui);
             let mut to_account = false;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Watch history").font(bold(26.0)).color(p.text));
@@ -1524,11 +1720,16 @@ impl App {
             }
             ui.add_space(12.0);
             if entries.is_empty() {
-                ui.label(egui::RichText::new("Videos you watch show up here.").color(p.dim));
+                if q.is_empty() {
+                    centered_note(ui, p, icon::HISTORY, "No history yet", "Videos you watch show up here.");
+                } else {
+                    centered_note(ui, p, icon::SEARCH, "No results", "No video you watched matches that.");
+                }
             }
             let mut last_day = String::new();
+            let today = chrono::Local::now().date_naive();
             for (v, at) in &entries {
-                let day = chrono::DateTime::from_timestamp(*at, 0).map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d").to_string()).unwrap_or_default();
+                let day = chrono::DateTime::from_timestamp(*at, 0).map(|d| day_label(d.with_timezone(&chrono::Local).date_naive(), today)).unwrap_or_default();
                 if day != last_day {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new(&day).font(bold(17.0)).color(p.text));
@@ -1545,49 +1746,57 @@ impl App {
             }
         });
         if let Some(id) = remove {
-            self.lib.history.retain(|h| h.video.id != id);
-            self.lib.positions.remove(&id);
+            let (gone, kept) = std::mem::take(&mut self.lib.history).into_iter().partition(|h| h.video.id == id);
+            self.lib.history = kept;
+            let pos = self.lib.positions.remove_entry(&id).into_iter().collect();
             self.lib_dirty = true;
+            self.toast_undo("Removed from history", Undo::History(gone, pos));
         }
-        if clear {
-            self.lib.history.clear();
-            self.lib.positions.clear();
+        if clear && !self.lib.history.is_empty() {
+            let old = Undo::History(std::mem::take(&mut self.lib.history), std::mem::take(&mut self.lib.positions));
             self.lib_dirty = true;
-            self.toast("Watch history cleared");
+            self.toast_undo("Watch history cleared", old);
         }
     }
 
     fn later_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let list = self.lib.watch_later.clone();
-        let mut remove = None;
+        let mut remove = vec![];
         list_page(ui, "later", |ui| {
+            self.scroll_keys(ui);
             ui.label(egui::RichText::new("Watch later").font(bold(26.0)).color(p.text));
-            ui.label(egui::RichText::new(format!("{} videos • middle-click any video to add it", list.len())).color(p.dim));
+            if list.is_empty() {
+                centered_note(ui, p, icon::CLOCK, "Nothing saved yet", "Point at a video and click the clock on its picture to save it for later.");
+                return;
+            }
+            ui.label(egui::RichText::new(plural(list.len(), "video")).color(p.dim));
             ui.add_space(14.0);
             for v in &list {
-                let id = v.id.clone();
                 self.video_row(ui, v, 220.0, acts, Some(&mut |app: &mut App, ui: &mut Ui, r: Rect| {
                     if icon_button(ui, Rect::from_min_size(pos2(r.right() - 36.0, r.top()), vec2(34.0, 34.0)), icon::CLOSE, 13.0, app.pal, "Remove").clicked() {
-                        remove = Some(id.clone());
+                        remove.push(Act::ToggleWatchLater(v.clone()));
                     }
                 }));
                 ui.add_space(10.0);
             }
         });
-        if let Some(id) = remove {
-            self.lib.watch_later.retain(|v| v.id != id);
-            self.lib_dirty = true;
-        }
+        acts.append(&mut remove);
     }
 
     fn subs_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let subs = self.lib.subs.clone();
         list_page(ui, "subs", |ui| {
+            self.scroll_keys(ui);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Subscriptions").font(bold(26.0)).color(p.text));
-                ui.label(egui::RichText::new(format!("{} channels", subs.len())).color(p.dim));
+                ui.label(egui::RichText::new(plural(subs.len(), "channel")).color(p.dim));
+                if subs.len() > 8 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.subs_filter).hint_text("Find a channel").desired_width(220.0));
+                    });
+                }
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -1605,7 +1814,14 @@ impl App {
                 }
             });
             ui.add_space(14.0);
-            for s in &subs {
+            let find = if subs.len() > 8 { self.subs_filter.trim().to_lowercase() } else { String::new() };
+            let found: Vec<&ChannelItem> = subs.iter().filter(|s| find.is_empty() || s.name.to_lowercase().contains(&find)).collect();
+            if subs.is_empty() {
+                centered_note(ui, p, icon::SUBS, "No subscriptions yet", "Subscribe to a channel, or import them above.");
+            } else if found.is_empty() {
+                centered_note(ui, p, icon::SEARCH, "No results", "You aren't subscribed to a channel with that name.");
+            }
+            for s in found {
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click());
                 if resp.hovered() {
@@ -1643,6 +1859,7 @@ impl App {
         let mut local = false;
         let mut more = false;
         list_page(ui, "yt-history", |ui| {
+            self.scroll_keys(ui);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Watch history").font(bold(26.0)).color(p.text));
                 ui.add_space(12.0);
@@ -1664,9 +1881,11 @@ impl App {
             if let Some(e) = &error {
                 ui.label(egui::RichText::new(e).color(p.accent));
             } else if videos.is_empty() && loading {
-                ui.label(egui::RichText::new("Loading your history…").color(p.dim));
+                skeleton_rows(ui, p, 220.0, 6);
+            } else if videos.is_empty() && !q.is_empty() {
+                centered_note(ui, p, icon::SEARCH, "No results", "No video you watched lately matches that.");
             } else if videos.is_empty() {
-                ui.label(egui::RichText::new("Nothing here yet.").color(p.dim));
+                centered_note(ui, p, icon::HISTORY, "No history yet", "Videos you watch show up here.");
             }
             for v in &videos {
                 self.video_row(ui, v, 220.0, acts, None);
@@ -1701,6 +1920,7 @@ impl App {
         let lists: Vec<PlaylistItem> = f.page.items.iter().filter_map(|i| if let Item::Playlist(pl) = i { Some(pl.clone()) } else { None }).collect();
         let (loading, error) = (f.loading, f.error.clone());
         list_page(ui, "playlists", |ui| {
+            self.scroll_keys(ui);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Playlists").font(bold(26.0)).color(p.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1715,7 +1935,9 @@ impl App {
             if let Some(e) = &error {
                 ui.label(egui::RichText::new(e).color(p.accent));
             } else if lists.is_empty() && loading {
-                ui.label(egui::RichText::new("Loading your playlists…").color(p.dim));
+                skeleton_rows(ui, p, 220.0, 5);
+            } else if lists.is_empty() {
+                centered_note(ui, p, icon::LIST, "No playlists yet", "Playlists you make or save on YouTube show up here.");
             }
             for pl in &lists {
                 self.playlist_row(ui, pl, 220.0, acts);
@@ -1729,22 +1951,23 @@ impl App {
         let dir = self.settings.downloads();
         let mut clear = false;
         list_page(ui, "downloads", |ui| {
+            self.scroll_keys(ui);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Downloads").font(bold(26.0)).color(p.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(format!("{}  Open folder", icon::FOLDER)).clicked() {
                         let _ = open::that(&dir);
                     }
-                    if ui.button("Clear finished").clicked() {
+                    if self.downloads.iter().any(|d| d.done.is_some() || d.error.is_some()) && ui.button("Clear finished").clicked() {
                         clear = true;
                     }
                 });
             });
-            ui.label(egui::RichText::new(format!("Saved to {}. Right-click any video (or use the Download button under the player) for MP3 or MP4.", dir.display())).color(p.dim));
+            ui.label(egui::RichText::new(format!("Saved to {}", dir.display())).color(p.dim));
             ui.add_space(14.0);
             let files = folder_media(&dir);
             if self.downloads.is_empty() && files.is_empty() {
-                ui.label(egui::RichText::new("Nothing downloaded yet.").color(p.dim));
+                centered_note(ui, p, icon::DOWNLOAD, "Nothing downloaded yet", "Use the Download button under a video, or right-click any video, to save it as MP4 or MP3.");
             }
             for d in &self.downloads {
                 egui::Frame::new().fill(p.surface2).corner_radius(10).inner_margin(12).show(ui, |ui| {
@@ -1764,10 +1987,27 @@ impl App {
                             }
                         });
                     } else if let Some(e) = &d.error {
-                        ui.label(egui::RichText::new(e).color(p.accent));
+                        ui.add(egui::Label::new(egui::RichText::new(e).color(p.accent)).wrap());
+                        if ui.link("Try again").clicked() {
+                            acts.push(Act::RetryDownload(d.id));
+                        }
                     } else {
-                        let text = if d.converting { "Converting…".to_string() } else { format!("{:.0}%", d.progress * 100.0) };
-                        ui.add(egui::ProgressBar::new(d.progress).text(text).desired_height(8.0).fill(p.accent));
+                        ui.add_space(4.0);
+                        ui.add(egui::ProgressBar::new(d.progress).desired_height(6.0).fill(p.accent));
+                        ui.horizontal(|ui| {
+                            let text = match (d.converting, d.progress > 0.0) {
+                                (true, _) => "Converting…".to_string(),
+                                (_, false) => "Starting…".to_string(),
+                                _ if d.speed.is_empty() => format!("{:.0}%", d.progress * 100.0),
+                                _ => format!("{:.0}% • {}", d.progress * 100.0, d.speed),
+                            };
+                            ui.label(egui::RichText::new(text).color(p.dim));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.link("Cancel").clicked() {
+                                    acts.push(Act::CancelDownload(d.id));
+                                }
+                            });
+                        });
                     }
                 });
                 ui.add_space(8.0);
@@ -1777,16 +2017,30 @@ impl App {
                 ui.label(egui::RichText::new("In your folder").font(bold(17.0)).color(p.text));
                 ui.add_space(6.0);
                 for f in files.iter() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 8.0, p.hover);
                     }
                     let audio = matches!(f.ext.as_str(), "mp3" | "m4a" | "opus" | "ogg" | "wav" | "flac");
-                    ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, if audio { icon::AUDIO } else { icon::PLAY }, icon_font(16.0), p.dim);
-                    let g = bidi::galley(ui.painter(), &f.name, bold(14.0), p.text, r.width() - 260.0, 1);
-                    ui.painter().galley(pos2(r.left() + 46.0, r.top() + 5.0), g, p.text);
+                    // (our downloads know their video, so they get its picture and plain title)
+                    let v = Video::from_file(&f.path);
+                    let th = Rect::from_min_size(r.min + vec2(8.0, 6.0), vec2(89.0, 50.0));
+                    let tex = if v.on_youtube() { self.images.get(&v.thumb_url(), 480) } else { None };
+                    match tex {
+                        Some(t) => egui::Image::new(&t).corner_radius(6).paint_at(ui, th),
+                        None => {
+                            ui.painter().rect_filled(th, 6.0, p.surface);
+                            ui.painter().text(th.center(), Align2::CENTER_CENTER, if audio { icon::AUDIO } else { icon::PLAY }, icon_font(16.0), p.dim);
+                        }
+                    }
+                    let (tx, tw) = (th.right() + 14.0, r.width() - 210.0);
+                    let g = bidi::galley(ui.painter(), &v.title, bold(14.5), p.text, tw, 1);
+                    ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top() + 11.0), g, p.text);
                     let meta = format!("{} • {} • {}", f.ext.to_uppercase(), human_size(f.size), f.when);
-                    ui.painter().text(pos2(r.left() + 46.0, r.top() + 26.0), Align2::LEFT_TOP, meta, font(12.5), p.dim);
+                    ui.painter().text(pos2(tx, r.top() + 34.0), Align2::LEFT_TOP, meta, font(12.5), p.dim);
                     let sr = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), vec2(36.0, 36.0));
                     let or = sr.translate(vec2(-40.0, 0.0));
                     if icon_button(ui, sr, icon::FOLDER, 15.0, p, "Show in folder").clicked() {
@@ -1796,7 +2050,6 @@ impl App {
                     } else if resp.clicked() {
                         acts.push(Act::Play(Video::from_file(&f.path), None, None));
                     }
-                    resp.on_hover_text("Play");
                 }
             }
         });
@@ -1902,40 +2155,8 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("Keyboard").font(bold(16.0)).color(p.text));
-                    for (k, d) in [
-                        ("Space / K", "play / pause"),
-                        ("J / L", "back / forward 10 s"),
-                        ("← / →", "back / forward 5 s"),
-                        ("↑ / ↓", "volume"),
-                        ("M", "mute"),
-                        ("F / double-click", "full screen"),
-                        ("T", "theater mode"),
-                        ("I", "mini player"),
-                        ("C", "captions"),
-                        ("0 – 9", "jump to 0 – 90 %"),
-                        (", / .", "previous / next frame (paused)"),
-                        ("Shift+N", "next video"),
-                        ("/ or Ctrl+L or Ctrl+K", "search"),
-                        ("Alt+← / Backspace / mouse back", "back"),
-                    ] {
-                        ui.horizontal(|ui| {
-                            // each key as a keycap, left-aligned in its column
-                            let (col, _) = ui.allocate_exact_size(vec2(260.0, 26.0), Sense::hover());
-                            let mut x = col.left();
-                            for (i, part) in k.split(" / ").flat_map(|x| x.split(" or ")).enumerate() {
-                                if i > 0 {
-                                    let g = ui.painter().layout_no_wrap("/".into(), font(12.5), p.dim);
-                                    ui.painter().galley(pos2(x + 4.0, col.center().y - g.size().y / 2.0), g.clone(), p.dim);
-                                    x += g.size().x + 8.0;
-                                }
-                                let g = ui.painter().layout_no_wrap(part.to_string(), bold(12.5), p.text);
-                                let kr = Rect::from_min_size(pos2(x, col.center().y - 11.0), vec2(g.size().x + 14.0, 22.0));
-                                ui.painter().rect(kr, 5.0, p.surface, Stroke::new(1.0, p.line), StrokeKind::Inside);
-                                ui.painter().galley(pos2(kr.left() + 7.0, kr.center().y - g.size().y / 2.0), g, p.text);
-                                x = kr.right();
-                            }
-                            ui.label(egui::RichText::new(d).color(p.dim));
-                        });
+                    for (k, d) in SHORTCUTS {
+                        shortcut_row(ui, p, k, d, 260.0);
                     }
                 }
                 1 => {
@@ -2153,7 +2374,6 @@ enum PageRef<'a> {
 
 pub struct MediaFile {
     pub path: std::path::PathBuf,
-    pub name: String,
     pub ext: String,
     pub size: u64,
     pub when: String,
@@ -2183,8 +2403,7 @@ fn folder_media(dir: &std::path::Path) -> std::sync::Arc<Vec<MediaFile>> {
             let md = e.metadata().ok()?;
             let modified = md.modified().ok()?;
             let when = chrono::DateTime::<chrono::Local>::from(modified).format("%b %-d, %Y").to_string();
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            Some((modified, MediaFile { path, name, ext, size: md.len(), when }))
+            Some((modified, MediaFile { path, ext, size: md.len(), when }))
         })
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
@@ -2231,6 +2450,16 @@ fn friendly_schedule_on(s: &str, today: chrono::NaiveDate) -> Option<String> {
 #[cfg(test)]
 mod schedule_tests {
     use super::friendly_schedule_on;
+    #[test]
+    fn days() {
+        let d = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let today = d(2026, 1, 1);
+        assert_eq!(super::day_label(today, today), "Today");
+        assert_eq!(super::day_label(d(2025, 12, 31), today), "Yesterday");
+        assert_eq!(super::day_label(d(2025, 12, 30), today), "Tuesday, December 30, 2025");
+        assert_eq!(super::day_label(d(2026, 3, 2), d(2026, 5, 1)), "Monday, March 2");
+    }
+
     #[test]
     fn schedule_lines() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
@@ -2286,6 +2515,83 @@ fn list_page(ui: &mut Ui, salt: &str, f: impl FnOnce(&mut Ui)) {
             });
         });
     });
+}
+
+/// Every shortcut: " / " and " or " separate the keys.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Space / K", "play / pause"),
+    ("J / L", "back / forward 10 s"),
+    ("← / →", "back / forward 5 s"),
+    ("↑ / ↓", "volume"),
+    ("M", "mute"),
+    ("F / double-click", "full screen"),
+    ("T", "theater mode"),
+    ("I", "mini player"),
+    ("P", "pop-out player"),
+    ("C", "captions"),
+    ("0 – 9", "jump to 0 – 90 %"),
+    (", / .", "previous / next frame (paused)"),
+    ("Shift+N", "next video"),
+    ("Shift+P", "previous video"),
+    ("S / D", "slower / faster"),
+    ("R", "normal speed, and back"),
+    ("G", "your preferred speed"),
+    ("/ or Ctrl+L or Ctrl+K", "search"),
+    ("Alt+← / Backspace", "back (or the mouse's back button)"),
+    ("Page Up / Page Down", "scroll the page"),
+    ("Ctrl+,", "settings"),
+    ("? or F1", "these shortcuts"),
+];
+
+/// Keys as keycaps in a column of their own (at least `col_w` wide), and what they do.
+fn shortcut_row(ui: &mut Ui, p: theme::Pal, keys: &str, what: &str, col_w: f32) {
+    ui.horizontal(|ui| {
+        let caps: Vec<_> = keys.split(" / ").flat_map(|x| x.split(" or ")).map(|k| ui.painter().layout_no_wrap(k.to_string(), bold(12.5), p.text)).collect();
+        let slash = ui.painter().layout_no_wrap("/".into(), font(12.5), p.dim);
+        let w: f32 = caps.iter().map(|g| g.size().x + 14.0).sum::<f32>() + (caps.len() as f32 - 1.0) * (slash.size().x + 8.0);
+        let (col, _) = ui.allocate_exact_size(vec2(w.max(col_w), 26.0), Sense::hover());
+        let mut x = col.left();
+        for (i, g) in caps.into_iter().enumerate() {
+            if i > 0 {
+                ui.painter().galley(pos2(x + 4.0, col.center().y - slash.size().y / 2.0), slash.clone(), p.dim);
+                x += slash.size().x + 8.0;
+            }
+            let kr = Rect::from_min_size(pos2(x, col.center().y - 11.0), vec2(g.size().x + 14.0, 22.0));
+            ui.painter().rect(kr, 5.0, p.surface, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            ui.painter().galley(pos2(kr.left() + 7.0, kr.center().y - g.size().y / 2.0), g, p.text);
+            x = kr.right();
+        }
+        ui.label(egui::RichText::new(what).color(p.dim));
+    });
+}
+
+/// The whole title in a tooltip, when it was cut short.
+fn full_title(ui: &Ui, r: Rect, g: &egui::Galley, title: &str, id: Id) {
+    if g.elided && ui.rect_contains_pointer(r) {
+        ui.interact(r, id.with("title"), Sense::hover()).on_hover_text(title);
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "Today", "Yesterday", "Monday, March 2" (with the year, when it's another one).
+fn day_label(d: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    match (today - d).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ if d.year() == today.year() => d.format("%A, %B %-d").to_string(),
+        _ => d.format("%A, %B %-d, %Y").to_string(),
+    }
+}
+
+/// Something didn't load: what and why, with a button to try again (true when clicked).
+fn failed_note(ui: &mut Ui, p: theme::Pal, ic: &str, title: &str, why: &str) -> bool {
+    centered_note(ui, p, ic, title, why);
+    ui.add_space(14.0);
+    ui.vertical_centered(|ui| ui.add(egui::Button::new(format!("{}  Try again", icon::REFRESH)).min_size(vec2(120.0, 36.0))).clicked()).inner
 }
 
 pub fn centered_note(ui: &mut Ui, p: theme::Pal, ic: &str, title: &str, body: &str) {

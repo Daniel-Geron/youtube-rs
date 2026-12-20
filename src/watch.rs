@@ -2,12 +2,12 @@
 //! controls with SponsorBlock segments and chapters on the seek bar, the info / dislikes /
 //! description / comments, related videos, the mini player and full screen.
 
-use crate::app::{Act, App, Page};
+use crate::app::{Act, App, Page, UP_NEXT};
 use crate::bidi;
 use crate::ext::{self, Category, SegAction};
 use crate::theme::{self, bold, font, icon, icon_font};
 use crate::tools::Format;
-use crate::views::{appear, centered_note, icon_button, pill, quality_label, spinner};
+use crate::views::{appear, centered_note, icon_button, pill, quality_label, skeleton, skeleton_rows, spinner};
 use crate::yt::{Comment, Item, Video};
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -201,6 +201,8 @@ impl App {
                     ui.add_space(16.0);
                     self.related(ui, acts, true);
                 }
+                // (after the playlist's own list, which would take the scroll)
+                self.scroll_keys(ui);
                 let near_bottom = ui.clip_rect().bottom() + 600.0 > ui.min_rect().bottom();
                 if near_bottom && !self.settings.hide_comments {
                     acts.push(Act::MoreComments);
@@ -386,6 +388,52 @@ impl App {
         if r.width() > 300.0 {
             self.sb_button(ui, r, &st);
         }
+        self.up_next_card(ui, r, acts);
+    }
+
+    /// The video ended and another follows: which, when, and a way to say no.
+    fn up_next_card(&mut self, ui: &mut Ui, video: Rect, acts: &mut Vec<Act>) {
+        let Some(at) = self.up_next else { return };
+        let Some((next, _)) = self.next_video() else { return };
+        let left = UP_NEXT.as_secs_f32() - at.elapsed().as_secs_f32();
+        let title = self.title_of(&next).into_owned();
+        let picture = video.width() >= 460.0;
+        let w = if picture { 430.0 } else { (video.width() - 24.0).clamp(220.0, 300.0) };
+        let white = Color32::from_gray(241);
+        egui::Area::new(Id::new("up-next")).order(egui::Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(video.center()).show(ui.ctx(), |ui| {
+            let h = if picture { 162.0 } else { 136.0 };
+            let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            // (square: it sits in a hole cut out of the video, so round corners would be black)
+            ui.painter().rect_filled(r.expand(2.0), 0.0, Color32::from_gray(33));
+            // the time left, shrinking along the top
+            let bar = Rect::from_min_size(r.min + vec2(14.0, 34.0), vec2((r.width() - 28.0) * (left / UP_NEXT.as_secs_f32()).clamp(0.0, 1.0), 2.0));
+            ui.painter().rect_filled(bar, 1.0, self.pal.accent);
+            ui.painter().text(r.min + vec2(14.0, 10.0), Align2::LEFT_TOP, format!("Up next in {}", left.ceil().max(1.0)), font(13.0), Color32::from_gray(180));
+            let mut tx = r.left() + 14.0;
+            if picture {
+                let th = Rect::from_min_size(r.min + vec2(14.0, 46.0), vec2(106.0, 60.0));
+                self.thumb(ui, th, &next, 6);
+                tx = th.right() + 12.0;
+            }
+            let tw = r.right() - 14.0 - tx;
+            let g = bidi::galley(ui.painter(), if title.is_empty() { "Next video" } else { &title }, bold(15.0), white, tw, 2);
+            let gh = g.size().y;
+            ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top() + 46.0), g, white);
+            if picture && !next.channel.is_empty() {
+                crate::views::line_at(ui, pos2(tx, r.top() + 48.0 + gh), &next.channel, font(13.0), Color32::from_gray(170), tw);
+            }
+            let dark = theme::pal(true);
+            let y = r.bottom() - 46.0;
+            let play = Rect::from_min_size(pos2(r.right() - 14.0 - 104.0, y), vec2(104.0, 34.0));
+            let cancel = Rect::from_min_size(pos2(play.left() - 8.0 - 90.0, y), vec2(90.0, 34.0));
+            if pill(ui, play, "Play now", true, dark).clicked() {
+                acts.push(Act::PlayNext);
+            }
+            if pill(ui, cancel, "Cancel", false, dark).clicked() {
+                acts.push(Act::CancelNext);
+            }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
 
     fn seekbar(&mut self, ui: &mut Ui, r: Rect, st: &Snap, acts: &mut Vec<Act>) {
@@ -561,12 +609,18 @@ impl App {
                 self.settings.volume = v;
                 self.settings_dirty = true;
             }
+            vresp.on_hover_text(if st.muted { "Muted".to_string() } else { format!("Volume {:.0}%", st.volume) });
             x += 92.0;
         } else {
             x += 16.0;
         }
         // time, chapter, status
-        let mut status = format!("{} / {}", clock(st.time), clock(st.duration));
+        let short_status = if self.settings.time_left && st.duration > 0.0 {
+            format!("-{} / {}", clock((st.duration - st.time).max(0.0)), clock(st.duration))
+        } else {
+            format!("{} / {}", clock(st.time), clock(st.duration))
+        };
+        let mut status = short_status.clone();
         if let Some(c) = st.chapters.iter().rev().find(|c| c.time <= st.time + 0.5) {
             if !compact && !c.title.is_empty() {
                 status = format!("{status}  •  {}", c.title);
@@ -586,7 +640,7 @@ impl App {
             }
         }
         // (drawn last, in the room the right-side buttons leave)
-        let short_status = format!("{} / {}", clock(st.time), clock(st.duration));
+        let timed = !(st.live && !st.from_start) && st.duration > 0.0;
         let mut status_at = x;
         // live: "From start" / "Go live" before the time
         if st.live && !compact {
@@ -610,7 +664,7 @@ impl App {
         }
         rx -= 40.0;
         if compact {
-            draw_status(ui, &status, &short_status, status_at, rx - 24.0, row_y, fg);
+            self.status(ui, &status, &short_status, status_at, rx - 24.0, row_y, fg, timed);
             return;
         }
         if !self.fullscreen {
@@ -754,7 +808,21 @@ impl App {
         if let Some(s) = new_speed {
             self.set_speed(s);
         }
-        draw_status(ui, &status, &short_status, status_at, sr.left() - 8.0, row_y, fg);
+        self.status(ui, &status, &short_status, status_at, sr.left() - 8.0, row_y, fg, timed);
+    }
+
+    /// The time, and what's playing; a click switches between the time played and left.
+    #[allow(clippy::too_many_arguments)]
+    fn status(&mut self, ui: &mut Ui, long: &str, short: &str, x: f32, limit: f32, row_y: f32, fg: Color32, timed: bool) {
+        let r = draw_status(ui, long, short, x, limit, row_y, fg);
+        if !timed {
+            return;
+        }
+        let resp = ui.interact(r.expand2(vec2(4.0, 6.0)), Id::new("clock"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.on_hover_text(if self.settings.time_left { "Show the time played" } else { "Show the time left" }).clicked() {
+            self.settings.time_left = !self.settings.time_left;
+            self.settings_dirty = true;
+        }
     }
 
     /// SponsorBlock's floating button over the video: skip a segment that isn't skipped
@@ -1143,10 +1211,16 @@ impl App {
         let replies = now.replies.clone();
         let Some(c) = comments else {
             if loading || now.watch.is_none() && now.watch_error.is_none() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Loading comments…").color(p.dim));
-                });
+                // shaped like the comments on their way
+                let c = skeleton(ui, p);
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(150.0, 20.0)), 6.0, c);
+                for w in [0.7, 0.45, 0.6, 0.35] {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+                    ui.painter().circle_filled(r.min + vec2(20.0, 24.0), 20.0, c);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(52.0, 8.0), vec2(120.0, 11.0)), 5.0, c);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(52.0, 28.0), vec2((r.width() - 60.0) * w, 13.0)), 5.0, c);
+                }
             } else if now.watch.as_ref().map(|w| w.comments_cont.is_none()).unwrap_or(false) {
                 ui.label(egui::RichText::new("Comments are turned off.").color(p.dim));
             }
@@ -1220,7 +1294,17 @@ impl App {
                     }
                     ui.label(egui::RichText::new(&c.published).font(font(12.5)).color(p.dim));
                 });
-                self.rich_text(ui, &c.text, acts, usize::MAX);
+                // a long one shows its beginning, so it doesn't push the others away
+                let key = Id::new(("comment-open", &c.author_id, &c.text));
+                let open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                let short = beginning(&c.text);
+                self.rich_text(ui, short.as_deref().filter(|_| !open).unwrap_or(&c.text), acts, usize::MAX);
+                if short.is_some() {
+                    let label = egui::RichText::new(if open { "Show less" } else { "Read more" }).font(bold(13.0)).color(p.dim);
+                    if ui.add(egui::Label::new(label).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ui.data_mut(|d| d.insert_temp(key, !open));
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("{}  {}", icon::LIKE, c.likes)).font(font(12.5)).color(p.dim));
                     if c.hearted {
@@ -1235,9 +1319,8 @@ impl App {
         let p = self.pal;
         let Some(now) = &self.now else { return };
         let Some(w) = now.watch.clone() else {
-            if now.watch_error.is_none() {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.spinner());
+            if now.watch_error.is_none() && !self.settings.hide_related {
+                skeleton_rows(ui, p, if wide { 220.0 } else { 168.0 }, 8);
             }
             return;
         };
@@ -1402,12 +1485,33 @@ impl App {
                 }
             }
             // progress line
-            let frac = if st.duration > 0.0 { (st.time / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w, 2.0)), 0.0, p.line);
-            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w * frac, 2.0)), 0.0, p.accent);
+            // (a click or drag on it jumps there)
+            let mut t = st.time;
+            let mut thick = 2.0;
+            if st.duration > 0.0 && !(st.live && !st.from_start) {
+                let seek = ui.interact(Rect::from_min_size(bar.min, vec2(w, 11.0)), Id::new("mini-seek"), Sense::click_and_drag());
+                let hot = ui.ctx().animate_bool_with_time(Id::new("mini-seek-hot"), seek.hovered() || seek.dragged(), 0.12);
+                thick += 3.0 * hot;
+                if let Some(pp) = seek.interact_pointer_pos() {
+                    t = ((pp.x - bar.left()) / w).clamp(0.0, 1.0) as f64 * st.duration;
+                }
+                if seek.drag_stopped() || seek.clicked() {
+                    if let (true, Some(pl)) = (seek.interact_pointer_pos().is_some() && !st.eof, &self.player) {
+                        pl.seek_to(t);
+                    } else {
+                        acts.push(Act::Seek(t));
+                    }
+                }
+            }
+            let frac = if st.duration > 0.0 { (t / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w, thick)), 0.0, p.line);
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w * frac, thick)), 0.0, p.accent);
             let g = bidi::galley(ui.painter(), &title, bold(13.5), p.text, w - 140.0, 1);
-            ui.painter().galley(pos2(bar.left() + 12.0, bar.top() + 12.0), g, p.text);
-            ui.painter().text(pos2(bar.left() + 12.0, bar.top() + 34.0), Align2::LEFT_TOP, if st.live && !st.from_start { "● LIVE".to_string() } else { format!("{} / {}", clock(st.time), clock(st.duration)) }, font(12.0), if st.live && !st.from_start { theme::hex(0xff4e45) } else { p.dim });
+            ui.painter().galley(pos2(bidi::draw_x(&g, bar.left() + 12.0, bar.left() + w - 128.0), bar.top() + 12.0), g, p.text);
+            if ui.interact(Rect::from_min_max(bar.min + vec2(8.0, 12.0), pos2(bar.right() - 120.0, bar.bottom())), Id::new("mini-title"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                acts.push(Act::Go(Page::Watch));
+            }
+            ui.painter().text(pos2(bar.left() + 12.0, bar.top() + 34.0), Align2::LEFT_TOP, if st.live && !st.from_start { "● LIVE".to_string() } else { format!("{} / {}", clock(t), clock(st.duration)) }, font(12.0), if st.live && !st.from_start { theme::hex(0xff4e45) } else { p.dim });
             let cy = bar.center().y;
             let pal = p;
             if icon_button(ui, Rect::from_center_size(pos2(bar.right() - 22.0, cy), vec2(34.0, 34.0)), icon::CLOSE, 13.0, pal, "Close").clicked() {
@@ -1635,14 +1739,47 @@ fn wheel(ui: &Ui) -> f32 {
 
 /// The player's time / chapter / status text on one line between `x` and `limit`: the long
 /// form when it fits, else the short one, cut with "…" if even that doesn't fit.
-fn draw_status(ui: &Ui, long: &str, short: &str, x: f32, limit: f32, row_y: f32, fg: Color32) {
+fn draw_status(ui: &Ui, long: &str, short: &str, x: f32, limit: f32, row_y: f32, fg: Color32) -> Rect {
     let room = (limit - x).max(40.0);
     let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font(13.5), fg).size().x <= room;
     let text = if fits(long) { long } else { short };
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font(13.5), fg);
     job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let g = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(x, row_y - g.size().y / 2.0), g, fg);
+    let r = Rect::from_min_size(pos2(x, row_y - g.size().y / 2.0), g.size());
+    ui.painter().galley(r.min, g, fg);
+    r
+}
+
+/// The beginning of a long comment; `None` when it's short enough to show whole.
+fn beginning(text: &str) -> Option<String> {
+    const LINES: usize = 5;
+    const CHARS: usize = 450;
+    let mut out = String::new();
+    let mut n = 0;
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let room = CHARS.saturating_sub(n);
+        let len = line.chars().count();
+        if len > room {
+            let cut: String = line.chars().take(room).collect();
+            // at a word, unless there's none
+            out.push_str(cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a));
+            break;
+        }
+        out.push_str(line);
+        n += len;
+        if i + 1 == LINES {
+            break;
+        }
+    }
+    let out = out.trim_end();
+    // (nothing is gained by hiding a few words or one more line)
+    let hidden = text.chars().count() - out.chars().count();
+    let more_lines = text.trim_end().lines().count().saturating_sub(out.lines().count());
+    (hidden > 80 || more_lines > 2).then(|| format!("{out}…"))
 }
 
 /// A round icon button whose icon morphs between `icons.0` (off) and `icons.1` (on): the old
@@ -1684,6 +1821,17 @@ fn gradient(painter: &egui::Painter, r: Rect, stops: &[(f32, u8)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_comments_are_cut() {
+        assert_eq!(super::beginning("short"), None);
+        assert_eq!(super::beginning(&"a\n".repeat(7)), None);
+        assert_eq!(super::beginning(&"ab\n".repeat(30)).unwrap(), "ab\nab\nab\nab\nab…");
+        let long = super::beginning(&"word ".repeat(300)).unwrap();
+        assert!(long.chars().count() <= 451 && long.ends_with("word…"), "{long}");
+        // letters of more than one byte
+        assert!(super::beginning(&"שלום ".repeat(300)).unwrap().ends_with("שלום…"));
+    }
 
     #[test]
     fn corners_are_round_and_alike() {

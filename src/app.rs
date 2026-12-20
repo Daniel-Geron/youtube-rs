@@ -93,6 +93,9 @@ pub struct Now {
     pub liked: Option<bool>,
 }
 
+/// How long the next video waits after one ends.
+pub const UP_NEXT: Duration = Duration::from_secs(6);
+
 /// Which feed from your account: `App::feeds[FEED_…]`.
 pub const FEED_RECS: usize = 0;
 pub const FEED_SUBS: usize = 1;
@@ -170,6 +173,12 @@ pub enum Act {
     Back,
     Forward,
     Download(Video, Format),
+    /// stops a download and takes it off the list
+    CancelDownload(u64),
+    RetryDownload(u64),
+    Undo,
+    /// doesn't play the next video after all
+    CancelNext,
     ToggleWatchLater(Video),
     /// a video, and whether to stop recommending its whole channel
     NotInterested(Video, bool),
@@ -200,9 +209,21 @@ pub enum Act {
     Rate(Option<bool>),
 }
 
+/// What a toast's Undo button brings back.
+pub enum Undo {
+    Subscription(ChannelItem),
+    /// a Watch later video and its place in the list
+    Later(Video, usize),
+    History(Vec<store::HistoryEntry>, HashMap<String, (f64, f64)>),
+}
+
 pub struct DlJob {
     pub id: u64,
+    pub video: Video,
     pub title: String,
+    /// "4.2 MiB/s • 0:12 left"
+    pub speed: String,
+    pub cancel: tools::Cancel,
     pub format: Format,
     pub progress: f32,
     pub converting: bool,
@@ -250,6 +271,20 @@ pub struct App {
     short_channels: HashMap<String, Option<String>>,
     pub downloads: Vec<DlJob>,
     pub toast: Option<(String, Instant)>,
+    /// what the toast's Undo button does
+    pub undo: Option<Undo>,
+    /// the video ended and the next one starts in a few seconds (since when)
+    pub up_next: Option<Instant>,
+    /// the next video starts where the last one was (the mini player), instead of opening
+    /// the watch page
+    keep_page: bool,
+    /// the sidebar over the page (the watch page, narrow windows)
+    pub drawer: bool,
+    /// the keyboard shortcuts are showing
+    pub show_keys: bool,
+    /// the suggestion picked with the arrow keys
+    pub sugg_sel: Option<usize>,
+    pub subs_filter: String,
     pub mouse_moved: Instant,
     pub last_mouse: egui::Pos2,
     /// speed before "R" reset (pressing R again goes back to it, like Video Speed Controller)
@@ -377,6 +412,13 @@ impl App {
             short_channels: HashMap::new(),
             downloads: vec![],
             toast: None,
+            undo: None,
+            up_next: None,
+            keep_page: false,
+            drawer: false,
+            show_keys: false,
+            sugg_sel: None,
+            subs_filter: String::new(),
             mouse_moved: Instant::now(),
             last_mouse: egui::Pos2::ZERO,
             speed_before_reset: None,
@@ -508,7 +550,18 @@ impl App {
 
     pub fn toast(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), Instant::now()));
-        self.ctx.request_repaint_after(Duration::from_millis(3100));
+        self.undo = None;
+    }
+
+    /// A toast with an Undo button.
+    pub fn toast_undo(&mut self, s: impl Into<String>, undo: Undo) {
+        self.toast(s);
+        self.undo = Some(undo);
+    }
+
+    /// How long the toast on screen stays (seconds): longer with something to click.
+    pub fn toast_secs(&self) -> f32 {
+        if self.undo.is_some() { 7.0 } else { 3.0 }
     }
 
     pub fn set_on_top(&mut self, on: bool) {
@@ -840,7 +893,7 @@ impl App {
         }
         match press {
             Press::Next => self.act(Act::PlayNext),
-            Press::Previous => self.play_previous(),
+            Press::Previous => self.act(Act::PlayPrevious),
             _ => {
                 let Some(p) = &self.player else { return };
                 match press {
@@ -1067,7 +1120,8 @@ impl App {
         if self.played.len() > 200 {
             self.played.remove(0);
         }
-        if !matches!(self.page, Page::Watch) {
+        self.up_next = None;
+        if !matches!(self.page, Page::Watch) && !(self.keep_page && self.settings.miniplayer) {
             self.go(Page::Watch);
         }
         // resume where you left off
@@ -1297,11 +1351,12 @@ impl App {
             Act::Forward => self.go_forward(),
             Act::Download(v, fmt) => {
                 let id = self.next_seq();
+                let cancel = tools::Cancel::default();
                 let title = if v.title.is_empty() { v.id.clone() } else { v.title.clone() };
-                self.downloads.insert(0, DlJob { id, title: title.clone(), format: fmt, progress: 0.0, converting: false, done: None, error: None });
+                self.downloads.insert(0, DlJob { id, video: v.clone(), title: title.clone(), speed: String::new(), cancel: cancel.clone(), format: fmt, progress: 0.0, converting: false, done: None, error: None });
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 let (dtx, drx) = channel();
-                tools::download(id, v.url(), fmt, self.settings.downloads(), dtx, move || wake());
+                tools::download(id, v.id.clone(), v.url(), fmt, self.settings.downloads(), cancel, dtx, move || wake());
                 std::thread::spawn(move || {
                     while let Ok(e) = drx.recv() {
                         let _ = tx.send(Msg::Dl(e));
@@ -1315,9 +1370,9 @@ impl App {
                 if add {
                     self.lib.watch_later.insert(0, v);
                     self.toast("Saved to Watch later");
-                } else {
-                    self.lib.watch_later.retain(|w| w.id != id);
-                    self.toast("Removed from Watch later");
+                } else if let Some(i) = self.lib.watch_later.iter().position(|w| w.id == id) {
+                    let v = self.lib.watch_later.remove(i);
+                    self.toast_undo("Removed from Watch later", Undo::Later(v, i));
                 }
                 self.lib_dirty = true;
                 if self.signed_in {
@@ -1377,6 +1432,10 @@ impl App {
                 }
             }
             Act::Unsubscribe(id) => {
+                let was = self.lib.subs.iter().find(|s| s.id == id).cloned().or_else(|| {
+                    let n = self.now.as_ref().filter(|n| n.video.channel_id == id)?;
+                    Some(ChannelItem { id: id.clone(), name: n.video.channel.clone(), avatar: n.watch.as_ref().map(|w| w.avatar.clone()).unwrap_or_default(), ..Default::default() })
+                });
                 if self.signed_in {
                     let i2 = id.clone();
                     self.account_change(move || yt::subscribe(&i2, false));
@@ -1388,11 +1447,15 @@ impl App {
                 self.feed.videos.retain(|v| v.channel_id != id);
                 store::save_feed(&self.feed);
                 self.lib_dirty = true;
-                self.toast("Unsubscribed");
+                match was {
+                    Some(c) => self.toast_undo(format!("Unsubscribed from {}", c.name), Undo::Subscription(c)),
+                    None => self.toast("Unsubscribed"),
+                }
             }
             Act::Copy(s) => {
+                let link = s.starts_with("https://");
                 self.ctx.copy_text(s);
-                self.toast("Link copied");
+                self.toast(if link { "Link copied" } else { "Copied" });
             }
             Act::Browser(url) => {
                 // descriptions and comments are anyone's text: only open web pages (not files,
@@ -1411,14 +1474,65 @@ impl App {
             Act::LoadComments(newest) => self.load_comments(newest),
             Act::MoreComments => self.more_comments(),
             Act::Replies(i) => self.load_replies(i),
+            // (from the mini player or the pop-out, you stay on the page you're on)
             Act::PlayNext => {
+                self.keep_page = true;
                 if let Some((v, list)) = self.next_videos.pop() {
                     self.step_to(v, list, true);
                 } else if let Some((v, list)) = self.next_video() {
                     self.play(v, None, list);
                 }
+                self.keep_page = false;
             }
-            Act::PlayPrevious => self.play_previous(),
+            Act::PlayPrevious => {
+                self.keep_page = true;
+                self.play_previous();
+                self.keep_page = false;
+            }
+            Act::CancelNext => self.up_next = None,
+            Act::Undo => {
+                self.toast = None;
+                match self.undo.take() {
+                    Some(Undo::Subscription(c)) => self.act(Act::Subscribe(c)),
+                    Some(Undo::Later(v, at)) => {
+                        let id = v.id.clone();
+                        if !self.lib.watch_later.iter().any(|w| w.id == id) {
+                            self.lib.watch_later.insert(at.min(self.lib.watch_later.len()), v);
+                            self.lib_dirty = true;
+                            if self.signed_in {
+                                self.account_change(move || yt::watch_later(&id, true));
+                            }
+                        }
+                    }
+                    Some(Undo::History(entries, positions)) => {
+                        // (what you watched since stays)
+                        for e in entries {
+                            if !self.lib.history.iter().any(|h| h.video.id == e.video.id) {
+                                self.lib.history.push(e);
+                            }
+                        }
+                        self.lib.history.sort_by_key(|h| std::cmp::Reverse(h.at));
+                        for (id, p) in positions {
+                            self.lib.positions.entry(id).or_insert(p);
+                        }
+                        self.lib_dirty = true;
+                    }
+                    None => {}
+                }
+            }
+            Act::CancelDownload(id) => {
+                if let Some(i) = self.downloads.iter().position(|d| d.id == id) {
+                    let d = self.downloads.remove(i);
+                    std::thread::spawn(move || d.cancel.cancel());
+                    self.toast("Download cancelled");
+                }
+            }
+            Act::RetryDownload(id) => {
+                if let Some(i) = self.downloads.iter().position(|d| d.id == id) {
+                    let d = self.downloads.remove(i);
+                    self.act(Act::Download(d.video, d.format));
+                }
+            }
             Act::ImportFile => {
                 let tx = self.tx.clone();
                 let wake = self.wake.clone();
@@ -1719,11 +1833,11 @@ impl App {
             },
             Msg::Dl(e) => {
                 let id = match &e {
-                    DlEvent::Progress(i, _) | DlEvent::Converting(i) | DlEvent::Done(i, _) | DlEvent::Failed(i, _) => *i,
+                    DlEvent::Progress(i, ..) | DlEvent::Converting(i) | DlEvent::Done(i, _) | DlEvent::Failed(i, _) => *i,
                 };
                 let Some(j) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
                 match e {
-                    DlEvent::Progress(_, p) => j.progress = p,
+                    DlEvent::Progress(_, p, s) => (j.progress, j.speed) = (p, s),
                     DlEvent::Converting(_) => j.converting = true,
                     DlEvent::Done(_, f) => {
                         j.progress = 1.0;
@@ -1879,6 +1993,20 @@ impl App {
         }
         if alt(Key::ArrowRight) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) {
             self.go_forward();
+            return;
+        }
+        if (self.show_keys || self.drawer || self.up_next.is_some()) && pressed(Key::Escape) {
+            if self.show_keys {
+                self.show_keys = false;
+            } else if self.drawer {
+                self.drawer = false;
+            } else {
+                self.up_next = None;
+            }
+            return;
+        }
+        if pressed(Key::Questionmark) || shift(Key::Slash) || pressed(Key::F1) {
+            self.show_keys = !self.show_keys;
             return;
         }
         if pressed(Key::Slash) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::L)) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::K)) {
@@ -2051,9 +2179,30 @@ impl App {
                 self.lib.positions.insert(id, (d.max(1.0), d.max(1.0)));
                 self.lib_dirty = true;
                 let in_list = now.list.is_some();
-                if in_list || (self.settings.autoplay && !self.settings.hide_end_suggestions) {
+                if in_list {
                     self.act(Act::PlayNext);
+                } else if self.settings.autoplay && !self.settings.hide_end_suggestions {
+                    if matches!(self.page, Page::Watch) && self.popout.is_none() && self.next_video().is_some() {
+                        // a few seconds to say no, as on YouTube
+                        self.up_next = Some(Instant::now());
+                        let wake = self.wake.clone();
+                        std::thread::spawn(move || {
+                            // (a minimized window draws nothing that would wake us up)
+                            std::thread::sleep(UP_NEXT + Duration::from_millis(50));
+                            wake();
+                        });
+                    } else {
+                        self.act(Act::PlayNext);
+                    }
                 }
+            }
+        }
+        if let Some(at) = self.up_next {
+            if !self.player.as_ref().is_some_and(|p| p.snapshot(|s| s.eof)) {
+                self.up_next = None; // replayed, or jumped back into it
+            } else if at.elapsed() >= UP_NEXT {
+                self.up_next = None;
+                self.act(Act::PlayNext);
             }
         }
         if let Some(t) = catch_up {

@@ -81,7 +81,7 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 
 - Search with suggestions and filters, or paste any YouTube link
 - Channels, playlists, comments with replies, and endless related videos
-- Searchable history, and Watch later (middle-click any video)
+- Searchable history, and Watch later (the clock on a thumbnail, or middle-click)
 - A sidebar you can reorder by dragging
 - Right-to-left text, such as Hebrew titles
 
@@ -126,7 +126,9 @@ Home is then a private subscription feed, stored only on this computer. Subscrib
 | Shift+N / Shift+P | next / previous video |
 | / or Ctrl+L | search |
 | Alt+←, Backspace, mouse back button | back |
+| Page Up / Page Down | scroll the page |
 | Ctrl+, | settings |
+| ? or F1 | all shortcuts |
 
 ## Build
 
