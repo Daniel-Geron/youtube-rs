@@ -748,9 +748,6 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
             let _ = cmd.send(c);
         };
         send(json!(["set_property", "start", start_prop]));
-        if !keep_paused {
-            send(json!(["set_property", "pause", false]));
-        }
         match r {
             Ok(c) => {
                 st.fast = true;
@@ -779,6 +776,11 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
                 }
                 load_ytdl(&st, &cmd)
             }
+        }
+        // (after loadfile: un-paused while still at the end of the previous video, mpv's
+        // keep-open can pause again before the new file is loaded, which then stays paused)
+        if !keep_paused {
+            send(json!(["set_property", "pause", false]));
         }
         drop(st);
         wake();
