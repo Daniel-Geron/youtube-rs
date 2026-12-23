@@ -1,6 +1,6 @@
 [package]
 name = "youtube-rs"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "A lightweight native YouTube client for Windows with SponsorBlock, Return YouTube Dislike, DeArrow and more built in. No Electron, no browser engine."
 license = "MIT"
