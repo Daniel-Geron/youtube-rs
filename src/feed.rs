@@ -119,10 +119,10 @@ pub fn refresh(subs: Vec<ChannelItem>, tx: Sender<FeedEvent>, wake: impl Fn() + 
             let (queue, results, done, tx, wake) = (queue.clone(), results.clone(), done.clone(), tx.clone(), wake.clone());
             threads.push(std::thread::spawn(move || {
                 loop {
-                    let Some(ch) = queue.lock().unwrap().pop() else { break };
+                    let Some(ch) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
                     let vids = fetch_channel(&ch);
-                    results.lock().unwrap().extend(vids);
-                    let mut d = done.lock().unwrap();
+                    results.lock().unwrap_or_else(|e| e.into_inner()).extend(vids);
+                    let mut d = done.lock().unwrap_or_else(|e| e.into_inner());
                     *d += 1;
                     let _ = tx.send(FeedEvent::Progress(*d, total));
                     wake();
@@ -132,7 +132,7 @@ pub fn refresh(subs: Vec<ChannelItem>, tx: Sender<FeedEvent>, wake: impl Fn() + 
         for t in threads {
             let _ = t.join();
         }
-        let mut all = std::mem::take(&mut *results.lock().unwrap());
+        let mut all = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
         all.sort_by(|a, b| b.ts.cmp(&a.ts));
         let mut seen = std::collections::HashSet::new();
         all.retain(|v| seen.insert(v.id.clone()));

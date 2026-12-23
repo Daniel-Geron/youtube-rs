@@ -26,12 +26,14 @@ mod theme;
 mod tools;
 mod views;
 mod watch;
+mod watchdog;
 mod yt;
 
 fn main() {
     if std::env::var_os("UI_TEST_POS").is_none() && !sys::claim_main_instance() {
         return; // already open; it was brought to the front
     }
+    watchdog::install();
     let (rgba, width, height) = (icon::smooth(64), 64, 64);
     let viewport = egui::ViewportBuilder::default()
         .with_title(sys::TITLE)

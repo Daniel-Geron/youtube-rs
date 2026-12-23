@@ -157,3 +157,4 @@ The interface is [egui](https://github.com/emilk/egui), drawn on the CPU into a 
 
 - `%APPDATA%\youtube-rs`: settings, subscriptions, history, Watch later and, if you signed in, your YouTube cookies
 - `%LOCALAPPDATA%\youtube-rs\cache`: thumbnails, deleted after two weeks
+- `%LOCALAPPDATA%\youtube-rs\crash.log`: what happened, if the app ever crashes or stops responding

@@ -355,6 +355,23 @@ pub fn speed_label(on: bool, speed: f64) -> String {
     if on && (speed - 1.0).abs() >= 0.005 { format!("{speed:.2}×") } else { String::new() }
 }
 
+/// For testing the crash log only: `YT_TEST_FAIL=freeze` stops the window for 8 s and `crash`
+/// crashes the app, 8 s after start.
+fn test_failure() {
+    use std::sync::OnceLock;
+    static AT: OnceLock<Option<(Instant, String)>> = OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some((at, what)) = AT.get_or_init(|| std::env::var("YT_TEST_FAIL").ok().map(|w| (Instant::now(), w))) else { return };
+    if at.elapsed() < Duration::from_secs(8) || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    match what.as_str() {
+        "freeze" => std::thread::sleep(Duration::from_secs(8)),
+        "crash" => panic!("test crash"),
+        _ => {}
+    }
+}
+
 pub fn spawn(tx: &Sender<Msg>, wake: &Wake, f: impl FnOnce() -> Msg + Send + 'static) {
     let (tx, wake) = (tx.clone(), wake.clone());
     std::thread::spawn(move || {
@@ -2160,6 +2177,7 @@ impl App {
     // ------------------------------------------------------------------ per-frame logic
 
     fn tick(&mut self) {
+        test_failure();
         self.popout_tick();
         if let Some(p) = &mut self.player {
             p.trim_memory();

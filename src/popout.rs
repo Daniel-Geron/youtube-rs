@@ -49,7 +49,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn push(e: Event) {
-    EVENTS.lock().unwrap().push(e);
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(e);
     if let Some(w) = WAKE.get() {
         w();
     }
@@ -57,7 +57,7 @@ fn push(e: Event) {
 
 /// Events since the last call.
 pub fn take_events() -> Vec<Event> {
-    std::mem::take(&mut *EVENTS.lock().unwrap())
+    std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub struct Popout {
@@ -129,12 +129,12 @@ impl Popout {
             KillTimer(self.hwnd, 1);
             DestroyWindow(self.hwnd);
         }
-        *INFO.lock().unwrap() = None;
+        *INFO.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Updates the bar (repaints only when something changed).
     pub fn set_info(&self, info: Info) {
-        let mut cur = INFO.lock().unwrap();
+        let mut cur = INFO.lock().unwrap_or_else(|e| e.into_inner());
         if cur.as_ref() != Some(&info) {
             *cur = Some(info);
             unsafe {
@@ -316,7 +316,7 @@ unsafe fn paint(hwnd: HWND) {
         let bar = RECT { left: 0, top, right: w, bottom: h };
         FillRect(dc, &bar, bg);
         DeleteObject(bg as _);
-        let info = INFO.lock().unwrap().clone().unwrap_or_default();
+        let info = INFO.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
         SetBkMode(dc, TRANSPARENT as _);
         let icons = font(hwnd, "Segoe Fluent Icons", 16, 400);
         let text = font(hwnd, "Segoe UI", 13, 600);

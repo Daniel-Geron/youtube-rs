@@ -112,7 +112,7 @@ impl Cancel {
         self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
         // (yt-dlp and the ffmpeg it started; the number is cleared before the process is let
         // go of, so it can't be another program's by now)
-        if let Some(pid) = *self.pid.lock().unwrap() {
+        if let Some(pid) = *self.pid.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).status();
         }
     }
@@ -190,7 +190,7 @@ pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, ca
             Ok(c) => c,
             Err(e) => return send(DlEvent::Failed(job, e.to_string())),
         };
-        *cancel.pid.lock().unwrap() = Some(child.id());
+        *cancel.pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
         if cancel.asked() {
             cancel.cancel(); // asked for while it started
         }
@@ -229,7 +229,7 @@ pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, ca
                 }
             }
         }
-        *cancel.pid.lock().unwrap() = None;
+        *cancel.pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let status = child.wait();
         let errors = errs.join().unwrap_or_default();
         if cancel.asked() && file.is_none() {

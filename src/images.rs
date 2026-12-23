@@ -23,12 +23,12 @@ impl Pool {
             std::thread::spawn(move || {
                 loop {
                     let job = {
-                        let mut g = q.0.lock().unwrap();
+                        let mut g = q.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(j) = g.pop_back() {
                                 break j;
                             }
-                            g = q.1.wait(g).unwrap();
+                            g = q.1.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     job();
@@ -39,7 +39,7 @@ impl Pool {
     }
 
     pub fn push(&self, job: impl FnOnce() + Send + 'static) {
-        let mut g = self.q.0.lock().unwrap();
+        let mut g = self.q.0.lock().unwrap_or_else(|e| e.into_inner());
         g.push_back(Box::new(job));
         // drop the oldest requests (things scrolled past long ago)
         while g.len() > 300 {

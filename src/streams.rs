@@ -131,7 +131,7 @@ fn cached(cache: &Cache, id: &str, wait: Duration, fetch: impl FnOnce() -> Resul
     let deadline = Instant::now() + wait;
     loop {
         {
-            let mut c = cache.lock().unwrap();
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
             match c.get(id) {
                 Some(Slot::Ready(at, r)) if at.elapsed() < TTL => return r.clone(),
                 Some(Slot::Pending) if Instant::now() < deadline => {}
@@ -146,7 +146,7 @@ fn cached(cache: &Cache, id: &str, wait: Duration, fetch: impl FnOnce() -> Resul
     let r = fetch();
     // a failure isn't remembered for long: it may be a network hiccup
     let at = if r.is_ok() { Instant::now() } else { Instant::now() - TTL + Duration::from_secs(60) };
-    cache.lock().unwrap().insert(id.to_string(), Slot::Ready(at, r.clone()));
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Slot::Ready(at, r.clone()));
     r
 }
 
@@ -164,7 +164,7 @@ fn ios_fetch(id: &str) -> Result<Info, String> {
     }
     static IOS_REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
     let account = crate::auth::current();
-    let skip_ios = account.is_some() && IOS_REFUSED.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(15 * 60));
+    let skip_ios = account.is_some() && IOS_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < Duration::from_secs(15 * 60));
     let (tx, rx) = std::sync::mpsc::channel();
     let mut expected = 0;
     if !skip_ios {
@@ -219,7 +219,7 @@ fn ios_fetch(id: &str) -> Result<Info, String> {
         _ => None,
     };
     if ios_err.as_deref().is_some_and(|e| e.contains("not a bot") || e.contains("Sign in")) {
-        *IOS_REFUSED.lock().unwrap() = Some(Instant::now());
+        *IOS_REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     let web_err = web.and_then(|w| w.err());
     log_web(&format!("{id}: iOS: {ios_err:?}; web: {web_err:?}"));
@@ -454,7 +454,7 @@ fn ytdlp(id: &str, format: &str) -> Result<Chosen, String> {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         {
-            let mut c = ytdlp_cache().lock().unwrap();
+            let mut c = ytdlp_cache().lock().unwrap_or_else(|e| e.into_inner());
             match c.get(&key) {
                 Some((at, Some(r))) if at.elapsed() < TTL => return r.clone(),
                 Some((_, None)) if Instant::now() < deadline => {}
@@ -468,7 +468,7 @@ fn ytdlp(id: &str, format: &str) -> Result<Chosen, String> {
     }
     let r = ytdlp_fetch(id, format);
     let at = if r.is_ok() { Instant::now() } else { Instant::now() - TTL + Duration::from_secs(60) };
-    ytdlp_cache().lock().unwrap().insert(key, (at, Some(r.clone())));
+    ytdlp_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, (at, Some(r.clone())));
     r
 }
 
@@ -550,7 +550,7 @@ fn ios(id: &str) -> Result<Info, String> {
 }
 
 fn known_ios(id: &str) -> bool {
-    matches!(ios_cache().lock().unwrap().get(id), Some(Slot::Pending) | Some(Slot::Ready(_, Ok(_))))
+    matches!(ios_cache().lock().unwrap_or_else(|e| e.into_inner()).get(id), Some(Slot::Pending) | Some(Slot::Ready(_, Ok(_))))
 }
 
 /// Starts looking up a video's streams in the background. With a yt-dlp `format`, also runs
@@ -624,7 +624,7 @@ impl Storyboard {
 
 /// The seek bar previews of a video whose streams were looked up.
 pub fn storyboard(id: &str) -> Option<Storyboard> {
-    match ios_cache().lock().unwrap().get(id) {
+    match ios_cache().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
         Some(Slot::Ready(_, Ok(i))) => i.storyboard.clone(),
         _ => None,
     }
@@ -638,7 +638,7 @@ fn live_dvr_map() -> &'static Mutex<HashMap<String, (f64, Instant)>> {
 /// How many seconds of a live stream can be rewound (from its oldest kept part to now), once
 /// `probe_dvr` or a from-the-start load has measured it.
 pub fn live_dvr(id: &str) -> Option<f64> {
-    live_dvr_map().lock().unwrap().get(id).map(|(total, at)| total + at.elapsed().as_secs_f64())
+    live_dvr_map().lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|(total, at)| total + at.elapsed().as_secs_f64())
 }
 
 /// Measures how far back a live stream can be rewound (in the background of live playback).
@@ -652,13 +652,13 @@ pub fn probe_dvr(id: &str, pref: &Pref) {
 /// lookup found it: the quick one, or yt-dlp's (the quick one is refused when YouTube wants
 /// a sign-in to prove we're not a bot).
 fn live_source(id: &str) -> Option<(String, String)> {
-    if let Some(Slot::Ready(_, Ok(i))) = ios_cache().lock().unwrap().get(id) {
+    if let Some(Slot::Ready(_, Ok(i))) = ios_cache().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
         if let (true, Some(h)) = (i.live, &i.hls) {
             return Some((h.clone(), i.ua.to_string()));
         }
     }
     let prefix = format!("{id}|");
-    ytdlp_cache().lock().unwrap().iter().find_map(|(k, (at, r))| match r {
+    ytdlp_cache().lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(k, (at, r))| match r {
         Some(Ok(c)) if k.starts_with(&prefix) && at.elapsed() < TTL => c.live_hls.clone().map(|h| (h, c.user_agent.clone())),
         _ => None,
     })
@@ -671,8 +671,8 @@ pub fn is_live(id: &str) -> bool {
 
 /// Forgets a video's streams (after they failed to play).
 pub fn forget(id: &str) {
-    ios_cache().lock().unwrap().remove(id);
-    ytdlp_cache().lock().unwrap().retain(|k, _| !k.starts_with(&format!("{id}|")));
+    ios_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    ytdlp_cache().lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&format!("{id}|")));
 }
 
 /// YouTube's player turns a video louder than its loudness target down by the difference,
@@ -840,7 +840,7 @@ fn live_from_start(id: &str, hls: &str, ua: &str, p: &Pref, start: f64) -> Resul
     let (pre, post) = (&tmpl[..at], &tmpl[at + mark.len()..]);
     let url = |sq: u64| format!("{pre}/sq/{sq}/{post}");
     let earliest = {
-        let known = live_earliest().lock().unwrap().get(id).copied();
+        let known = live_earliest().lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
         match known {
             Some(e) if e <= first_sq => e,
             _ => {
@@ -857,13 +857,13 @@ fn live_from_start(id: &str, hls: &str, ua: &str, p: &Pref, start: f64) -> Resul
                     }
                     hi
                 };
-                live_earliest().lock().unwrap().insert(id.to_string(), e);
+                live_earliest().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), e);
                 e
             }
         }
     };
     let total = (last_sq + 1 - earliest) as f64 * seg_dur;
-    live_dvr_map().lock().unwrap().insert(id.to_string(), (total, Instant::now()));
+    live_dvr_map().lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (total, Instant::now()));
     if start > 0.0 && total < start + 30.0 {
         return Ok(None);
     }

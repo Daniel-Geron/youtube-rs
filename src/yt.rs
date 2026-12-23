@@ -656,7 +656,8 @@ pub fn collect(v: &Value, page: &mut Page) {
                             page.items.push(Item::Playlist(p));
                         }
                     }
-                    "continuationItemRenderer" => {
+                    // (the newer name: playlists past their first 100 videos)
+                    "continuationItemRenderer" | "continuationItemViewModel" => {
                         if let Some(t) = find(x, "token").and_then(Value::as_str) {
                             page.cont = Some(t.to_string());
                         }
@@ -1071,7 +1072,7 @@ fn walk_comments(v: &Value, payloads: &std::collections::HashMap<String, Value>,
                             out.items.push(parse_comment(p));
                         }
                     }
-                    "continuationItemRenderer" => {
+                    "continuationItemRenderer" | "continuationItemViewModel" => {
                         if let Some(t) = find(x, "token").and_then(Value::as_str) {
                             out.cont = Some(t.to_string());
                         }
@@ -1381,6 +1382,29 @@ mod live_tests {
         let page = super::home().unwrap();
         assert!(!page.items.is_empty());
         eprintln!("home: {} items, me: {:?}", page.items.len(), super::me().map(|m| m.handle.len()));
+    }
+
+    /// A long playlist pages past its first 100 videos. Hits YouTube.
+    #[test]
+    #[ignore]
+    fn playlist_pages() {
+        let p = super::playlist("UUsBjURrPoezykLs9EqgamOA").unwrap();
+        let n = |pg: &super::Page| pg.items.iter().filter(|i| matches!(i, super::Item::Video(_))).count();
+        eprintln!("first: {} videos, cont {:?}", n(&p.page), p.page.cont.as_ref().map(|t| t.len()));
+        let mut cont = p.page.cont.clone();
+        let mut total = n(&p.page);
+        for _ in 0..3 {
+            let Some(t) = cont else { break };
+            let m = super::more("browse", &t);
+            match &m {
+                Ok(pg) => eprintln!("more: {} videos ({} items), cont {:?}", n(pg), pg.items.len(), pg.cont.as_ref().map(|t| t.len())),
+                Err(e) => eprintln!("more failed: {e}"),
+            }
+            let pg = m.unwrap();
+            total += n(&pg);
+            cont = pg.cont;
+        }
+        assert!(total > 150, "only {total}");
     }
 
     /// Hits YouTube; run with `cargo test -- --ignored`.

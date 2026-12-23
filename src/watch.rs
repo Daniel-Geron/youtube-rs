@@ -855,7 +855,7 @@ impl App {
             if resp.clicked() {
                 if let (Some(st), Some(pl)) = (player, &self.player) {
                     if undo {
-                        st.lock().unwrap().last_skip = None;
+                        st.lock().unwrap_or_else(|e| e.into_inner()).last_skip = None;
                     }
                     pl.seek_to(to);
                 }
@@ -1084,10 +1084,10 @@ impl App {
                     ui.painter().text(rr.center(), Align2::CENTER_CENTER, label, font(12.5), p.text);
                     if resp.on_hover_text(if self.settings.sb_action(s.category) == SegAction::Skip { "Skipped automatically. Click to watch it." } else { "Click to jump there." }).clicked() {
                         if let Some(pl) = &self.player {
-                            pl.state.lock().unwrap().skipped.clear();
-                            let idx = pl.state.lock().unwrap().segments.iter().position(|(x, _)| x.start == s.start);
+                            pl.state.lock().unwrap_or_else(|e| e.into_inner()).skipped.clear();
+                            let idx = pl.state.lock().unwrap_or_else(|e| e.into_inner()).segments.iter().position(|(x, _)| x.start == s.start);
                             if let Some(i) = idx {
-                                pl.state.lock().unwrap().skipped.push(i);
+                                pl.state.lock().unwrap_or_else(|e| e.into_inner()).skipped.push(i);
                             }
                         }
                         acts.push(Act::Seek(s.start));

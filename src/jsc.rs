@@ -29,14 +29,14 @@ pub fn player() -> Result<Player, String> {
     static CUR: Mutex<Option<(Instant, Player)>> = Mutex::new(None);
     // held while preparing: other lookups wait instead of preparing the same player again
     static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut cur = CUR.lock().unwrap();
+    let mut cur = CUR.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, p)) = cur.as_ref() {
         // a while old: still used, while a check for a newer version runs in the background
         // (so no video waits for it)
         if at.elapsed() > Duration::from_secs(30 * 60) && !REFRESHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
             std::thread::spawn(|| {
                 if let Ok(p) = current_id().and_then(|id| prepare(&id)) {
-                    *CUR.lock().unwrap() = Some((Instant::now(), p));
+                    *CUR.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), p));
                 }
                 REFRESHING.store(false, std::sync::atomic::Ordering::Relaxed);
             });

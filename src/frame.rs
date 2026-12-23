@@ -33,7 +33,7 @@ pub fn install(hwnd: isize, ctx: &egui::Context) {
     if std::env::var_os("YT_NATIVE_FRAME").is_some() {
         return;
     }
-    *CTX.lock().unwrap() = Some(ctx.clone());
+    *CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
     WINDOW.store(hwnd, Ordering::Relaxed);
     unsafe {
         if SetWindowSubclass(hwnd as HWND, Some(proc), 0x7974_7266, 0) == 0 {
@@ -57,7 +57,7 @@ fn to_rect(r: egui::Rect, ppp: f32) -> RECT {
 /// Called each frame the top bar is drawn: `bar` drags the window except over `controls`.
 pub fn set_caption(ctx: &egui::Context, bar: egui::Rect, controls: &[egui::Rect], max_button: Option<egui::Rect>) {
     let ppp = ctx.pixels_per_point();
-    let mut c = CAPTION.lock().unwrap();
+    let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
     c.bar = Some(to_rect(bar, ppp));
     c.controls = controls.iter().map(|r| to_rect(*r, ppp)).collect();
     c.max_button = max_button.map(|r| to_rect(r, ppp));
@@ -65,7 +65,7 @@ pub fn set_caption(ctx: &egui::Context, bar: egui::Rect, controls: &[egui::Rect]
 
 /// No title bar this frame (full screen).
 pub fn clear_caption() {
-    let mut c = CAPTION.lock().unwrap();
+    let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
     c.bar = None;
     c.controls.clear();
     c.max_button = None;
@@ -75,7 +75,7 @@ pub fn clear_caption() {
 /// The maximize button's hover state and a click on it (Windows sends those to the frame,
 /// not to egui, because the button is where Windows 11 shows the snap layouts).
 pub fn max_button_state() -> (bool, bool) {
-    let mut c = CAPTION.lock().unwrap();
+    let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
     (c.max_hover, std::mem::take(&mut c.max_clicked))
 }
 
@@ -97,7 +97,7 @@ pub fn close() {
 }
 
 fn repaint() {
-    if let Some(c) = CTX.lock().unwrap().as_ref() {
+    if let Some(c) = CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         c.request_repaint();
     }
 }
@@ -143,7 +143,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         HTTOP
                     } as LRESULT;
                 }
-                let c = CAPTION.lock().unwrap();
+                let c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
                 if c.max_button.as_ref().is_some_and(|m| inside(m, &p)) {
                     return HTMAXBUTTON as LRESULT;
                 }
@@ -154,7 +154,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_NCMOUSEMOVE => {
                 let on = wparam == HTMAXBUTTON as usize;
-                let mut c = CAPTION.lock().unwrap();
+                let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
                 if on && !c.max_hover {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
                     TrackMouseEvent(&mut t);
@@ -169,7 +169,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             WM_NCMOUSELEAVE | WM_MOUSEMOVE => {
-                let mut c = CAPTION.lock().unwrap();
+                let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
                 if c.max_hover {
                     c.max_hover = false;
                     c.max_down = false;
@@ -178,11 +178,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTMAXBUTTON as usize => {
-                CAPTION.lock().unwrap().max_down = true;
+                CAPTION.lock().unwrap_or_else(|e| e.into_inner()).max_down = true;
                 return 0;
             }
             WM_NCLBUTTONUP if wparam == HTMAXBUTTON as usize => {
-                let mut c = CAPTION.lock().unwrap();
+                let mut c = CAPTION.lock().unwrap_or_else(|e| e.into_inner());
                 if std::mem::take(&mut c.max_down) {
                     c.max_clicked = true;
                 }

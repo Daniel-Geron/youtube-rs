@@ -344,7 +344,7 @@ impl Player {
         let state = self.state.clone();
         std::thread::spawn(move || {
             let (Some(events), Some(control)) = (open_pipe(&pipe), open_pipe(&pipe)) else {
-                state.lock().unwrap().error = Some("mpv didn't start.".into());
+                state.lock().unwrap_or_else(|e| e.into_inner()).error = Some("mpv didn't start.".into());
                 wake();
                 return;
             };
@@ -451,7 +451,7 @@ impl Player {
             self.start(opts, wake.clone())?;
         }
         let seq = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let keep = (st.speed, st.volume, st.muted, st.subs_on, st.loops, st.load_seq + 1, st.startup);
             *st = State {
                 video_id: id.to_string(),
@@ -494,7 +494,7 @@ impl Player {
 
     /// Chapters from the description, shown when the stream itself has none.
     pub fn set_desc_chapters(&self, ch: Vec<(f64, String)>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.desc_chapters = ch.into_iter().map(|(time, title)| Chapter { time, title }).collect();
         if st.chapters.is_empty() {
             st.chapters = st.desc_chapters.clone();
@@ -502,7 +502,7 @@ impl Player {
     }
 
     pub fn set_segments(&self, segs: Vec<(Segment, SegAction)>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.segments = segs;
         st.skipped.clear();
     }
@@ -511,7 +511,7 @@ impl Player {
         if self.started {
             self.command(json!(["stop"]));
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.video_id.clear();
         st.loading = false;
         drop(st);
@@ -588,7 +588,7 @@ impl Player {
         if self.rewind_live(t) {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.time = t;
         st.eof = false;
         if st.seeking.is_some_and(|at| at.elapsed() < SEEK_WAIT) {
@@ -612,7 +612,7 @@ impl Player {
         self.seek_sum.set((sum, Some(Instant::now())));
         self.bezel(crate::bezel::Bezel::Seek(sum));
         let t = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // at the live edge, "back 10 s" is 10 s before the end of what can be rewound
             match (st.live && !st.from_start).then(|| crate::streams::live_dvr(&st.video_id)).flatten() {
                 Some(dvr) => (dvr + dt).clamp(0.0, dvr),
@@ -626,7 +626,7 @@ impl Player {
     /// its beginning (see `streams::live_from_start`) at `t` seconds into that. True when the
     /// seek was handled here (or can't be done yet).
     fn rewind_live(&self, t: f64) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.live || st.from_start || st.video_id.is_empty() {
             return false;
         }
@@ -706,7 +706,7 @@ impl Player {
     }
 
     pub fn snapshot<T>(&self, f: impl FnOnce(&State) -> T) -> T {
-        f(&self.state.lock().unwrap())
+        f(&self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -739,7 +739,7 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
     let start_prop = if start > 1.0 { format!("{start:.1}") } else { "none".into() };
     std::thread::spawn(move || {
         let r = crate::streams::resolve(&id, &pref, &format, start);
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if st.load_seq != seq {
             return; // another video was opened meanwhile
         }
@@ -867,7 +867,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let ev = v.get("event").and_then(Value::as_str).unwrap_or("");
         let mut repaint = true;
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         match ev {
             "property-change" => {
                 let data = v.get("data").cloned().unwrap_or(Value::Null);
@@ -1070,7 +1070,7 @@ fn watchdog(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>) {
         let Some(a) = ask(json!(["get_property", "avsync"])) else { return };
         let a = a.as_f64();
         let reopen_at = {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(a) = a.filter(|a| a.abs() > 0.1 || last_log.elapsed() > Duration::from_secs(5)) {
                 seek_trace(&format!("avsync {a:.3} at {:.2}", st.time));
                 last_log = Instant::now();
@@ -1104,7 +1104,7 @@ fn watchdog(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>) {
         still = (f64::NAN, Instant::now());
         let Some(path) = ask(json!(["get_property", "path"])) else { return };
         let Some(path) = path.as_str().filter(|p| !p.is_empty()) else { continue };
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.time = t;
         // (until it plays again: not frozen meanwhile)
         st.loading = true;

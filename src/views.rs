@@ -1327,8 +1327,9 @@ impl App {
             if a < 1.0 {
                 ui.multiply_opacity(a);
             }
-            for (i, item) in items.iter().enumerate() {
-                let visible = ui.cursor().top() < vp.bottom() + ui.min_rect().top() + 400.0;
+            let _ = vp;
+            near_end = lazy_rows(ui, Id::new(("search-rows", &s.query, s.filter.label())), n, 4, |ui, i| {
+                let item = &items[i];
                 ui.horizontal(|ui| {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
@@ -1341,10 +1342,7 @@ impl App {
                     });
                 });
                 ui.add_space(14.0);
-                if i + 4 >= n && visible {
-                    near_end = true;
-                }
-            }
+            });
             if has_more {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| ui.spinner());
@@ -1656,9 +1654,9 @@ impl App {
     /// The numbered videos; true when the last few are showing (time to load more).
     fn playlist_rows(&mut self, ui: &mut Ui, videos: &[Video], id: &str, has_more: bool, acts: &mut Vec<Act>) -> bool {
         let p = self.pal;
-        let mut near_end = false;
         let n = videos.len();
-        for (i, v) in videos.iter().enumerate() {
+        let near_end = lazy_rows(ui, Id::new(("pl-rows", id)), n, 5, |ui, i| {
+            let v = &videos[i];
             ui.horizontal(|ui| {
                 ui.add_sized(vec2(30.0, 20.0), egui::Label::new(egui::RichText::new((i + 1).to_string()).color(p.dim)));
                 ui.vertical(|ui| {
@@ -1675,10 +1673,7 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            if i + 5 >= n {
-                near_end = true;
-            }
-        }
+        });
         if has_more {
             ui.vertical_centered(|ui| ui.spinner());
         }
@@ -1726,15 +1721,14 @@ impl App {
                     centered_note(ui, p, icon::SEARCH, "No results", "No video you watched matches that.");
                 }
             }
-            let mut last_day = String::new();
             let today = chrono::Local::now().date_naive();
-            for (v, at) in &entries {
-                let day = chrono::DateTime::from_timestamp(*at, 0).map(|d| day_label(d.with_timezone(&chrono::Local).date_naive(), today)).unwrap_or_default();
-                if day != last_day {
+            let days: Vec<String> = entries.iter().map(|(_, at)| chrono::DateTime::from_timestamp(*at, 0).map(|d| day_label(d.with_timezone(&chrono::Local).date_naive(), today)).unwrap_or_default()).collect();
+            lazy_rows(ui, Id::new(("history-rows", q.as_str())), entries.len(), 0, |ui, i| {
+                let v = &entries[i].0;
+                if i == 0 || days[i] != days[i - 1] {
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new(&day).font(bold(17.0)).color(p.text));
+                    ui.label(egui::RichText::new(&days[i]).font(bold(17.0)).color(p.text));
                     ui.add_space(6.0);
-                    last_day = day;
                 }
                 let id = v.id.clone();
                 self.video_row(ui, v, 220.0, acts, Some(&mut |app: &mut App, ui: &mut Ui, r: Rect| {
@@ -1743,7 +1737,7 @@ impl App {
                     }
                 }));
                 ui.add_space(10.0);
-            }
+            });
         });
         if let Some(id) = remove {
             let (gone, kept) = std::mem::take(&mut self.lib.history).into_iter().partition(|h| h.video.id == id);
@@ -1772,14 +1766,15 @@ impl App {
             }
             ui.label(egui::RichText::new(plural(list.len(), "video")).color(p.dim));
             ui.add_space(14.0);
-            for v in &list {
+            lazy_rows(ui, Id::new("later-rows"), list.len(), 0, |ui, i| {
+                let v = &list[i];
                 self.video_row(ui, v, 220.0, acts, Some(&mut |app: &mut App, ui: &mut Ui, r: Rect| {
                     if icon_button(ui, Rect::from_min_size(pos2(r.right() - 36.0, r.top()), vec2(34.0, 34.0)), icon::CLOSE, 13.0, app.pal, "Remove").clicked() {
                         remove.push(Act::ToggleWatchLater(v.clone()));
                     }
                 }));
                 ui.add_space(10.0);
-            }
+            });
         });
         acts.append(&mut remove);
     }
@@ -2384,7 +2379,7 @@ fn folder_media(dir: &std::path::Path) -> std::sync::Arc<Vec<MediaFile>> {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
     static CACHE: Mutex<Option<(Instant, std::path::PathBuf, Arc<Vec<MediaFile>>)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap();
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, d, files)) = c.as_ref() {
         if d == dir && at.elapsed() < Duration::from_secs(4) {
             return files.clone();
@@ -2410,6 +2405,32 @@ fn folder_media(dir: &std::path::Path) -> std::sync::Arc<Vec<MediaFile>> {
     let files: Arc<Vec<MediaFile>> = Arc::new(files.into_iter().take(300).map(|(_, f)| f).collect());
     *c = Some((Instant::now(), dir.to_path_buf(), files.clone()));
     files
+}
+
+/// A long list's rows, drawn only on screen or near it: the others just take the room they
+/// took when last drawn (or what the others take, before then). `row` draws row `i`. True
+/// when one of the last `tail + 1` rows was drawn (time to load more).
+fn lazy_rows(ui: &mut Ui, key: Id, n: usize, tail: usize, mut row: impl FnMut(&mut Ui, usize)) -> bool {
+    let near = ui.clip_rect().expand2(vec2(0.0, 400.0));
+    let mut heights: Vec<f32> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    heights.resize(n, 0.0);
+    let mut guess = heights.iter().copied().find(|h| *h > 0.0);
+    let mut end = false;
+    for i in 0..n {
+        let top = ui.cursor().top();
+        let h = if heights[i] > 0.0 { Some(heights[i]) } else { guess };
+        if let Some(h) = h.filter(|h| top + h < near.top() || top > near.bottom()) {
+            ui.add_space(h);
+            continue;
+        }
+        // (an id of its own: the rows skipped before it don't change what egui calls it)
+        ui.push_id(i, |ui| row(ui, i));
+        heights[i] = ui.cursor().top() - top;
+        guess = Some(heights[i]);
+        end |= i + tail + 1 >= n;
+    }
+    ui.data_mut(|d| d.insert_temp(key, heights));
+    end
 }
 
 fn human_size(b: u64) -> String {

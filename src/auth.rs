@@ -77,20 +77,20 @@ pub fn load() {
     let browser = text.lines().find_map(|l| l.strip_prefix("# browser: ")).unwrap_or("").to_string();
     let a = Account { cookies: parse(&text), browser };
     if valid(&a.cookies) {
-        *ACCOUNT.write().unwrap() = Some(a);
+        *ACCOUNT.write().unwrap_or_else(|e| e.into_inner()) = Some(a);
     }
 }
 
 pub fn current() -> Option<Account> {
-    ACCOUNT.read().unwrap().clone()
+    ACCOUNT.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn signed_in() -> bool {
-    ACCOUNT.read().unwrap().is_some()
+    ACCOUNT.read().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn browser() -> String {
-    ACCOUNT.read().unwrap().as_ref().map(|a| a.browser.clone()).unwrap_or_default()
+    ACCOUNT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.browser.clone()).unwrap_or_default()
 }
 
 /// A cookie file for yt-dlp (youtube.com's cookies only), when signed in. YouTube sometimes
@@ -127,7 +127,7 @@ pub fn sign_out() {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    *ACCOUNT.write().unwrap() = None;
+    *ACCOUNT.write().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = std::fs::remove_file(file());
     std::thread::spawn(crate::chromium::forget);
 }
@@ -195,7 +195,7 @@ fn save(a: Account) -> Result<(), String> {
     }
     let _ = std::fs::create_dir_all(crate::store::data_dir());
     std::fs::write(file(), save).map_err(|e| e.to_string())?;
-    *ACCOUNT.write().unwrap() = Some(a);
+    *ACCOUNT.write().unwrap_or_else(|e| e.into_inner()) = Some(a);
     Ok(())
 }
 
