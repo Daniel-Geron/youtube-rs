@@ -894,6 +894,9 @@ impl App {
         if resp.clicked() && !chr.clicked() {
             acts.push(Act::Play(v.clone(), None, None));
         }
+        if resp.hovered() {
+            crate::autoscroll::take_click(ui);
+        }
         if resp.middle_clicked() {
             acts.push(Act::ToggleWatchLater(v.clone()));
         }
@@ -2643,6 +2646,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("G", "your preferred speed"),
     ("/ or Ctrl+L or Ctrl+K", "search"),
     ("Alt+← / Backspace", "back (or the mouse's back button)"),
+    ("Middle-click", "scroll by moving the mouse"),
     ("Page Up / Page Down", "scroll the page"),
     ("Ctrl+Plus / Ctrl+Minus", "zoom (or Ctrl+wheel)"),
     ("Ctrl+0", "normal zoom"),
