@@ -96,6 +96,7 @@ Go to **Settings → Your YouTube account → Sign in with Firefox** (or Chrome 
 - Home, Up next and related videos are personal to you.
 - Likes, subscriptions and Watch later change your real account.
 - What you watch goes into your YouTube history (you can turn this off in Settings).
+- More than one channel on your account (a brand channel)? Pick the one to use from your picture's menu, or in Settings.
 
 The cookies stay in `%APPDATA%\youtube-rs\cookies.txt` and are only ever sent to youtube.com. Signing out deletes them.
 

@@ -250,6 +250,11 @@ impl App {
                 if ui.button(format!("{}   Settings", icon::SETTINGS)).clicked() {
                     acts.push(Act::Go(Page::Settings));
                 }
+                if self.identities.len() > 1 {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Switch channel").color(p.dim));
+                    channel_choices(ui, &self.identities, acts);
+                }
                 ui.separator();
                 if ui.button("Sign out").clicked() {
                     acts.push(Act::SignOut);
@@ -2060,6 +2065,7 @@ impl App {
         let before = serde_json::to_string(&self.settings).unwrap_or_default();
         let sections = ["Playback", "Speed controller", "SponsorBlock", "Dislikes & DeArrow", "Unhook", "Downloads & app", "Your YouTube account"];
         let (signed_in, signing_in, browser) = (self.signed_in, self.signing_in, crate::auth::browser());
+        let identities = self.identities.clone();
         let r = ui.max_rect();
         let nav = Rect::from_min_size(r.min + vec2(16.0, 20.0), vec2(200.0, r.height() - 20.0));
         let body = Rect::from_min_max(pos2(nav.right() + 24.0, r.top()), r.max);
@@ -2253,6 +2259,11 @@ impl App {
                                 acts.push(Act::SignIn(b));
                             }
                         });
+                        if identities.len() > 1 {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("Channel").font(bold(15.0)).color(p.text));
+                            channel_choices(ui, &identities, acts);
+                        }
                     } else {
                         sign_in_buttons(ui, p, signing_in, acts);
                     }
@@ -2342,6 +2353,18 @@ impl App {
         }
         if old.always_on_top != s.always_on_top {
             self.set_on_top(s.always_on_top);
+        }
+    }
+}
+
+/// Your account's channels, the one you use marked; picking another switches to it.
+fn channel_choices(ui: &mut Ui, channels: &[crate::yt::Me], acts: &mut Vec<Act>) {
+    let current = crate::auth::page_id();
+    for c in channels {
+        let label = if c.handle.is_empty() { c.name.clone() } else { format!("{}  {}", c.name, c.handle) };
+        let on = c.page_id == current;
+        if ui.radio(on, label).clicked() && !on {
+            acts.push(Act::SwitchChannel(c.page_id.clone()));
         }
     }
 }

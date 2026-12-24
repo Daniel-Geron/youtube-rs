@@ -40,20 +40,25 @@ pub fn get_text(url: &str) -> Result<String, String> {
 }
 
 fn post(endpoint: &str, body: Value) -> Result<Value, String> {
+    post_with(endpoint, body, false)
+}
+
+/// `main`: as the account's main channel, whichever one you use.
+fn post_with(endpoint: &str, body: Value, main: bool) -> Result<Value, String> {
     let account = crate::auth::current();
-    let v = post_as(endpoint, body.clone(), account.as_ref())?;
+    let v = post_as(endpoint, body.clone(), account.as_ref(), main)?;
     // signed in, but YouTube answered as if not: the copied cookies went stale, so copy them
     // again from the browser and retry once
     let logged_out = v.pointer("/responseContext/mainAppWebResponseContext/loggedOut").and_then(Value::as_bool) == Some(true);
     if let Some(a) = account.filter(|_| logged_out) {
         if crate::auth::refresh(&a) {
-            return post_as(endpoint, body, crate::auth::current().as_ref());
+            return post_as(endpoint, body, crate::auth::current().as_ref(), main);
         }
     }
     Ok(v)
 }
 
-fn post_as(endpoint: &str, mut body: Value, account: Option<&crate::auth::Account>) -> Result<Value, String> {
+fn post_as(endpoint: &str, mut body: Value, account: Option<&crate::auth::Account>, main: bool) -> Result<Value, String> {
     body["context"] = json!({
         "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en", "gl": "US" }
     });
@@ -68,6 +73,9 @@ fn post_as(endpoint: &str, mut body: Value, account: Option<&crate::auth::Accoun
     if let Some(a) = account {
         let (cookie, auth) = a.headers();
         req = req.header("Cookie", cookie).header("Authorization", auth).header("X-Origin", crate::auth::ORIGIN).header("X-Goog-AuthUser", "0");
+        if !main && !a.page_id.is_empty() {
+            req = req.header("X-Goog-PageId", &a.page_id);
+        }
     }
     let mut r = req.send(body.to_string()).map_err(|e| format!("Network error: {e}"))?;
     let status = r.status().as_u16();
@@ -911,6 +919,39 @@ pub struct Me {
     pub name: String,
     pub handle: String,
     pub avatar: String,
+    /// which of the account's channels it is (see `auth::Account`); empty for the main one
+    pub page_id: String,
+}
+
+/// The channels of your account: the main one and any brand channels.
+pub fn identities() -> Result<Vec<Me>, String> {
+    let body = json!({ "requestType": "ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER", "callCircumstance": "SWITCHING_USERS_FULL" });
+    Ok(identities_in(&post_with("account/accounts_list", body, true)?))
+}
+
+fn identities_in(v: &Value) -> Vec<Me> {
+    let mut items = vec![];
+    find_all(v, "accountItem", &mut items);
+    find_all(v, "accountItemRenderer", &mut items);
+    let mut out: Vec<Me> = vec![];
+    for i in items {
+        // channels of another Google account in the same browser: these requests can't use them
+        let other = find(i, "signinUrl").and_then(Value::as_str).and_then(|u| u.split(['?', '&']).find_map(|kv| kv.strip_prefix("authuser="))).is_some_and(|n| n != "0");
+        if other || i.get("isDisabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let page_id = find(i, "pageIdToken").map(|t| s(t, "pageId")).unwrap_or_default();
+        if (!page_id.is_empty() && !crate::auth::is_page_id(&page_id)) || out.iter().any(|o| o.page_id == page_id) {
+            continue;
+        }
+        out.push(Me {
+            name: i.get("accountName").map(text).unwrap_or_default(),
+            handle: i.get("channelHandle").map(text).unwrap_or_default(),
+            avatar: last_thumb(i.get("accountPhoto")),
+            page_id,
+        });
+    }
+    out
 }
 
 pub fn me() -> Result<Me, String> {
@@ -920,6 +961,7 @@ pub fn me() -> Result<Me, String> {
         name: header.get("accountName").map(text).unwrap_or_default(),
         handle: header.get("channelHandle").map(text).unwrap_or_default(),
         avatar: last_thumb(header.get("accountPhoto")),
+        page_id: crate::auth::page_id(),
     })
 }
 
@@ -1012,7 +1054,11 @@ fn ping(url: &str) {
     }
     let Some(a) = crate::auth::current() else { return };
     let (cookie, auth) = a.headers();
-    let _ = agent().get(url).header("Cookie", cookie).header("Authorization", auth).header("X-Origin", crate::auth::ORIGIN).call();
+    let mut req = agent().get(url).header("Cookie", cookie).header("Authorization", auth).header("X-Origin", crate::auth::ORIGIN);
+    if !a.page_id.is_empty() {
+        req = req.header("X-Goog-AuthUser", "0").header("X-Goog-PageId", &a.page_id);
+    }
+    let _ = req.call();
 }
 
 impl Tracking {
@@ -1367,6 +1413,18 @@ not 3:00 a chapter
         assert_eq!(parse_clock("1:02:03"), Some(3723.0));
         assert_eq!(parse_clock("4:13"), Some(253.0));
         assert_eq!(parse_clock("LIVE"), None);
+    }
+
+    #[test]
+    fn lists_account_channels() {
+        let item = |name: &str, tokens: Value| json!({ "accountItem": { "accountName": { "simpleText": name }, "serviceEndpoint": { "selectActiveIdentityEndpoint": { "supportedTokens": tokens } } } });
+        let v = json!({ "contents": [
+            item("Main", json!([{ "accountSigninToken": { "signinUrl": "/signin?authuser=0" } }])),
+            item("Brand", json!([{ "accountSigninToken": { "signinUrl": "/signin?pageid=123&authuser=0" } }, { "pageIdToken": { "pageId": "123" } }])),
+            item("Other account", json!([{ "accountSigninToken": { "signinUrl": "/signin?authuser=1" } }, { "pageIdToken": { "pageId": "456" } }])),
+        ] });
+        let l: Vec<(String, String)> = identities_in(&v).into_iter().map(|m| (m.name, m.page_id)).collect();
+        assert_eq!(l, vec![("Main".to_string(), String::new()), ("Brand".to_string(), "123".to_string())]);
     }
 }
 

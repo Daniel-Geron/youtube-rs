@@ -152,11 +152,14 @@ pub enum Msg {
     Imported(Result<Vec<(String, String)>, String>),
     SubInfo(String, String, String),
     /// (subscriptions feed?, more?, result)
-    Account(usize, bool, Result<yt::Page, String>),
+    /// (these four start with the `account_turn` they were asked in)
+    Account(u64, usize, bool, Result<yt::Page, String>),
     SignedIn(Result<(), String>),
     Tracking(String, Option<yt::Tracking>),
-    Me(Result<yt::Me, String>),
-    MyChannels(Result<Vec<ChannelItem>, String>),
+    Me(u64, Result<yt::Me, String>),
+    MyChannels(u64, Result<Vec<ChannelItem>, String>),
+    /// your account's own channels, to switch between
+    Identities(u64, Result<Vec<yt::Me>, String>),
     /// a change to your account failed
     AccountError(String),
     /// a media key, headset button or Windows' media flyout
@@ -204,6 +207,8 @@ pub enum Act {
     Theme(ThemePref),
     SignIn(&'static str),
     SignOut,
+    /// uses another of your account's channels, by its page id (empty: the main one)
+    SwitchChannel(String),
     RefreshAccount(usize),
     /// like (`Some(true)`), dislike or clear the rating of the playing video
     Rate(Option<bool>),
@@ -327,6 +332,10 @@ pub struct App {
     pub signing_in: bool,
     /// signed in: your name and picture
     pub me: Option<yt::Me>,
+    /// your account's channels: the main one and any brand channels
+    pub identities: Vec<yt::Me>,
+    /// goes up when the account or channel changes: answers for the one before are dropped
+    pub account_turn: u64,
     /// Home when signed in: 0 = recommended, 1 = subscriptions
     pub home_tab: usize,
     pub feeds: [AccountFeed; 4],
@@ -465,6 +474,8 @@ impl App {
             signed_in: false,
             signing_in: false,
             me: None,
+            identities: vec![],
+            account_turn: 0,
             home_tab: 0,
             feeds: Default::default(),
             history_local: false,
@@ -488,8 +499,7 @@ impl App {
                 app.feeds[k].page.items = load_feed_cache(k).into_iter().map(Item::Video).collect();
             }
             newest_first(&mut app.feeds[FEED_SUBS].page.items);
-            spawn(&app.tx, &app.wake, || Msg::Me(yt::me()));
-            spawn(&app.tx, &app.wake, || Msg::MyChannels(yt::my_channels()));
+            app.load_account_info();
         }
         app.apply_theme();
         if app.settings.always_on_top {
@@ -1050,6 +1060,29 @@ impl App {
         }
     }
 
+    /// Who you are, your subscriptions, and the channels you can switch to.
+    fn load_account_info(&self) {
+        let turn = self.account_turn;
+        spawn(&self.tx, &self.wake, move || Msg::Me(turn, yt::me()));
+        // your subscriptions, for the sidebar and the subscription feed
+        spawn(&self.tx, &self.wake, move || Msg::MyChannels(turn, yt::my_channels()));
+        spawn(&self.tx, &self.wake, move || Msg::Identities(turn, yt::identities()));
+    }
+
+    /// Forgets what was loaded for the account or channel used until now.
+    fn clear_account(&mut self) {
+        self.account_turn += 1;
+        self.me = None;
+        self.feeds = Default::default();
+        for k in [FEED_RECS, FEED_SUBS] {
+            let _ = std::fs::remove_file(feed_cache_path(k));
+        }
+        // the video playing was reported to the other one's history
+        if let Some(now) = &mut self.now {
+            now.tracking = None;
+        }
+    }
+
     /// Loads (or refreshes) a feed from your account.
     pub fn load_account_feed(&mut self, kind: usize, more: bool) {
         if !self.signed_in {
@@ -1073,6 +1106,7 @@ impl App {
             f.loading = true;
             f.error = None;
         }
+        let turn = self.account_turn;
         spawn(&self.tx, &self.wake, move || {
             let r = match token {
                 Some(t) => yt::more("browse", &t),
@@ -1083,7 +1117,7 @@ impl App {
                     _ => yt::home(),
                 },
             };
-            Msg::Account(kind, more, r)
+            Msg::Account(turn, kind, more, r)
         });
     }
 
@@ -1581,13 +1615,20 @@ impl App {
             Act::SignOut => {
                 crate::auth::sign_out();
                 self.signed_in = false;
-                self.me = None;
-                self.feeds = Default::default();
-                for k in [FEED_RECS, FEED_SUBS] {
-                    let _ = std::fs::remove_file(feed_cache_path(k));
-                }
+                self.clear_account();
+                self.identities.clear();
                 self.toast("Signed out. Your cookies were deleted from this app.");
             }
+            Act::SwitchChannel(id) => match crate::auth::set_page_id(&id) {
+                Ok(()) => {
+                    self.clear_account();
+                    self.load_account_info();
+                    self.load_account_feed(FEED_RECS, false);
+                    let name = self.identities.iter().find(|c| c.page_id == id).map(|c| c.name.clone()).unwrap_or_default();
+                    self.toast(format!("Switched to {name}"));
+                }
+                Err(e) => self.toast(e),
+            },
             Act::RefreshAccount(kind) => self.load_account_feed(kind, false),
             Act::PopOut => self.pop_out(),
             Act::PopIn => self.pop_in(),
@@ -1890,7 +1931,14 @@ impl App {
                     Err(e) => self.toast(e),
                 }
             }
-            Msg::Account(kind, more, r) => {
+            // asked before you switched channel or signed out
+            Msg::Account(turn, ..) | Msg::Me(turn, _) | Msg::MyChannels(turn, _) | Msg::Identities(turn, _) if turn != self.account_turn => {}
+            Msg::Identities(_, r) => {
+                if let Ok(list) = r {
+                    self.identities = list;
+                }
+            }
+            Msg::Account(_, kind, more, r) => {
                 let f = &mut self.feeds[kind];
                 if more {
                     f.more_loading = false;
@@ -1925,23 +1973,21 @@ impl App {
                 match r {
                     Ok(()) => {
                         self.signed_in = true;
-                        spawn(&self.tx, &self.wake, || Msg::Me(yt::me()));
+                        self.clear_account();
+                        self.load_account_info();
                         self.toast("Signed in: Home now shows your own recommendations");
-                        self.feeds = Default::default();
                         self.home_tab = 0;
                         self.load_account_feed(FEED_RECS, false);
-                        // your subscriptions, for the sidebar and the subscription feed
-                        spawn(&self.tx, &self.wake, || Msg::MyChannels(yt::my_channels()));
                     }
                     Err(e) => self.toast(e),
                 }
             }
-            Msg::Me(r) => match r {
+            Msg::Me(_, r) => match r {
                 Ok(me) => self.me = Some(me),
                 Err(_) if self.signed_in => self.toast("Your YouTube sign-in has expired. Sign in again in Settings."),
                 Err(_) => {}
             },
-            Msg::MyChannels(r) => {
+            Msg::MyChannels(_, r) => {
                 // your YouTube subscriptions join the ones kept here (none are removed)
                 if let Ok(list) = r {
                     let mut added = 0;
