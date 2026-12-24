@@ -113,6 +113,12 @@ pub struct AccountFeed {
     pub loaded_at: Option<Instant>,
     /// last frame it was on screen
     pub shown_at: Option<Instant>,
+    /// loading more failed this many times in a row
+    fails: u32,
+    /// this many pages in a row had nothing new
+    dry: u32,
+    /// not to load more before this
+    retry_at: Option<Instant>,
 }
 
 impl AccountFeed {
@@ -129,6 +135,41 @@ impl AccountFeed {
             None => self.error.is_none(),
             Some(t) => returning && t.elapsed() > Duration::from_secs(5 * 60),
         }
+    }
+
+    /// Whether scrolling to the end loads more. The recommendations don't end: past the last
+    /// page, YouTube is asked for new ones (until it keeps giving the same ones).
+    pub fn has_more(&self, kind: usize) -> bool {
+        self.page.cont.is_some() || (kind == FEED_RECS && self.loaded_at.is_some() && !self.page.items.is_empty() && self.dry < 5)
+    }
+
+    /// Adds the next page, without the videos already there. After a failure it's tried again
+    /// a bit later, a few times from the same place.
+    fn add_more(&mut self, kind: usize, r: Result<yt::Page, String>) {
+        let wait = match r {
+            Ok(p) => {
+                self.fails = 0;
+                let ids: std::collections::HashSet<String> = self.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
+                let before = self.page.items.len();
+                self.page.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
+                let new = self.page.items[before..].iter().any(|i| matches!(i, Item::Video(_)));
+                self.dry = if new { 0 } else { self.dry + 1 };
+                self.page.cont = p.cont;
+                if kind == FEED_SUBS {
+                    newest_first(&mut self.page.items);
+                }
+                2 * self.dry.min(5) as u64
+            }
+            Err(_) => {
+                self.fails += 1;
+                // the place in the list may have expired
+                if self.fails >= 4 {
+                    self.page.cont = None;
+                }
+                1 << self.fails.min(6)
+            }
+        };
+        self.retry_at = (wait > 0).then(|| Instant::now() + Duration::from_secs(wait));
     }
 }
 
@@ -1112,14 +1153,17 @@ impl App {
         if f.loading || (more && f.more_loading) {
             return;
         }
-        let token = if more {
-            match f.page.cont.clone() {
-                Some(t) => Some(t),
-                None => return,
+        if more {
+            if !f.has_more(kind) {
+                return;
             }
-        } else {
-            None
-        };
+            if let Some(wait) = f.retry_at.and_then(|t| t.checked_duration_since(Instant::now())).filter(|w| !w.is_zero()) {
+                self.ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        // (recommendations past the last page: no token, so new ones)
+        let token = if more { f.page.cont.clone() } else { None };
         if more {
             f.more_loading = true;
         } else {
@@ -1992,19 +2036,13 @@ impl App {
                 let f = &mut self.feeds[kind];
                 if more {
                     f.more_loading = false;
-                } else {
-                    f.loading = false;
-                    f.loaded_at = Some(Instant::now());
+                    f.add_more(kind, r);
+                    return;
                 }
+                f.loading = false;
+                f.loaded_at = Some(Instant::now());
+                (f.fails, f.dry, f.retry_at) = (0, 0, None);
                 match r {
-                    Ok(p) if more => {
-                        let ids: std::collections::HashSet<String> = f.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
-                        f.page.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
-                        f.page.cont = p.cont;
-                        if kind == FEED_SUBS {
-                            newest_first(&mut f.page.items);
-                        }
-                    }
                     Ok(mut p) => {
                         if kind == FEED_SUBS {
                             newest_first(&mut p.items);
@@ -2014,7 +2052,6 @@ impl App {
                         }
                         f.page = p;
                     }
-                    Err(_) if more => f.page.cont = None,
                     Err(e) => f.error = Some(e),
                 }
             }
@@ -2640,6 +2677,50 @@ pub fn newest_first(items: &mut [Item]) {
         }
         _ => (1, 0),
     });
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    fn page(ids: &[&str], cont: Option<&str>) -> yt::Page {
+        yt::Page { items: ids.iter().map(|id| Item::Video(Video { id: id.to_string(), ..Default::default() })).collect(), cont: cont.map(str::to_string) }
+    }
+
+    fn feed(cont: Option<&str>) -> AccountFeed {
+        AccountFeed { page: page(&["a", "b"], cont), loaded_at: Some(Instant::now()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_failure_keeps_the_place() {
+        let mut f = feed(Some("t"));
+        f.add_more(FEED_SUBS, Err("network".into()));
+        assert_eq!(f.page.cont.as_deref(), Some("t"));
+        assert!(f.has_more(FEED_SUBS) && f.retry_at.is_some());
+        f.add_more(FEED_SUBS, Ok(page(&["c"], Some("t2"))));
+        assert_eq!((f.page.items.len(), f.page.cont.as_deref(), f.retry_at), (3, Some("t2"), None));
+        // it does stop when it never works
+        for _ in 0..4 {
+            f.add_more(FEED_SUBS, Err("network".into()));
+        }
+        assert!(!f.has_more(FEED_SUBS));
+    }
+
+    #[test]
+    fn recommendations_go_on_past_the_last_page() {
+        let mut f = feed(None);
+        assert!(f.has_more(FEED_RECS) && !f.has_more(FEED_SUBS));
+        f.add_more(FEED_RECS, Ok(page(&["b", "c"], None)));
+        assert_eq!(f.page.items.len(), 3);
+        assert!(f.has_more(FEED_RECS) && f.retry_at.is_none());
+        // until there's nothing new, several times in a row
+        for _ in 0..5 {
+            assert!(f.has_more(FEED_RECS));
+            f.add_more(FEED_RECS, Ok(page(&["a", "c"], None)));
+        }
+        assert!(!f.has_more(FEED_RECS));
+        assert_eq!(f.page.items.len(), 3);
+    }
 }
 
 #[cfg(test)]
