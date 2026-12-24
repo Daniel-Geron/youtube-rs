@@ -16,6 +16,10 @@ pub const ORIGIN: &str = "https://www.youtube.com";
 pub struct Account {
     pub cookies: Vec<(String, String)>,
     pub browser: String,
+    /// The channel you use, when it isn't the account's main one (a "brand" channel): cookies
+    /// only say which Google account it is, and YouTube takes the main channel unless each
+    /// request names another by this id.
+    pub page_id: String,
 }
 
 static ACCOUNT: RwLock<Option<Account>> = RwLock::new(None);
@@ -72,10 +76,20 @@ fn parse(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Page ids are plain numbers; anything else mustn't end up in a request header.
+pub fn is_page_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn saved_page_id(text: &str) -> String {
+    text.lines().find_map(|l| l.strip_prefix("# page id: ")).filter(|id| is_page_id(id)).unwrap_or("").to_string()
+}
+
 pub fn load() {
     let Ok(text) = std::fs::read_to_string(file()) else { return };
     let browser = text.lines().find_map(|l| l.strip_prefix("# browser: ")).unwrap_or("").to_string();
-    let a = Account { cookies: parse(&text), browser };
+    let page_id = saved_page_id(&text);
+    let a = Account { cookies: parse(&text), browser, page_id };
     if valid(&a.cookies) {
         *ACCOUNT.write().unwrap_or_else(|e| e.into_inner()) = Some(a);
     }
@@ -91,6 +105,17 @@ pub fn signed_in() -> bool {
 
 pub fn browser() -> String {
     ACCOUNT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.browser.clone()).unwrap_or_default()
+}
+
+/// The page id of the channel you use; empty for the account's main channel.
+pub fn page_id() -> String {
+    ACCOUNT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.page_id.clone()).unwrap_or_default()
+}
+
+/// Uses another of the account's channels from now on (empty: the main one).
+pub fn set_page_id(id: &str) -> Result<(), String> {
+    let a = current().ok_or("You're not signed in.")?;
+    save(Account { page_id: id.to_string(), ..a })
 }
 
 /// A cookie file for yt-dlp (youtube.com's cookies only), when signed in. YouTube sometimes
@@ -140,7 +165,7 @@ pub fn refresh(used: &Account) -> bool {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     match current() {
-        Some(now) if now != *used => return true,
+        Some(now) if now.cookies != used.cookies => return true,
         None => return false,
         _ => {}
     }
@@ -148,18 +173,25 @@ pub fn refresh(used: &Account) -> bool {
         return false;
     }
     *last = Some(std::time::Instant::now());
-    copy_cookies(&used.browser, false).is_ok() && current().is_some_and(|now| now != *used)
+    copy_cookies(&used.browser, false).is_ok() && current().is_some_and(|now| now.cookies != used.cookies)
 }
 
 /// Signs in with a browser: Firefox's YouTube cookies, or a sign-in window of the others.
 pub fn sign_in(browser: &str) -> Result<(), String> {
-    copy_cookies(browser, true)
+    copy_cookies(browser, true)?;
+    // signed in to another Google account: the channel used before isn't one of its channels
+    let id = page_id();
+    if !id.is_empty() && crate::yt::identities().is_ok_and(|l| !l.is_empty() && !l.iter().any(|c| c.page_id == id)) {
+        set_page_id("")?;
+    }
+    Ok(())
 }
 
 /// `ask`: a Chromium browser may open its sign-in window.
 fn copy_cookies(browser: &str, ask: bool) -> Result<(), String> {
     let cookies = if crate::chromium::is(browser) { crate::chromium::cookies(browser, ask)? } else { from_disk(browser)? };
-    save(Account { cookies, browser: browser.to_string() })
+    // (newer cookies, same channel)
+    save(Account { cookies, browser: browser.to_string(), page_id: page_id() })
 }
 
 /// The YouTube cookies of a browser where you're signed in, read from its files.
@@ -190,6 +222,9 @@ fn valid(cookies: &[(String, String)]) -> bool {
 
 fn save(a: Account) -> Result<(), String> {
     let mut save = format!("# Netscape HTTP Cookie File\n# browser: {}\n", a.browser);
+    if !a.page_id.is_empty() {
+        save.push_str(&format!("# page id: {}\n", a.page_id));
+    }
     for (k, v) in &a.cookies {
         save.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n"));
     }
@@ -208,9 +243,16 @@ mod tests {
         let t = "# Netscape\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n.google.com\tTRUE\t/\tTRUE\t0\tNID\tz\n";
         let c = parse(t);
         assert_eq!(c, vec![("SAPISID".into(), "abc".into()), ("SID".into(), "x".into())]);
-        let a = Account { cookies: c, browser: "firefox".into() };
+        let a = Account { cookies: c, browser: "firefox".into(), page_id: String::new() };
         let (cookie, auth) = a.headers();
         assert_eq!(cookie, "SAPISID=abc; SID=x");
         assert!(auth.starts_with("SAPISIDHASH "));
+    }
+
+    #[test]
+    fn reads_saved_page_id() {
+        assert_eq!(saved_page_id("# browser: edge\n# page id: 123456789\n"), "123456789");
+        assert_eq!(saved_page_id("# browser: edge\n"), "");
+        assert_eq!(saved_page_id("# page id: 12 34\n"), "");
     }
 }

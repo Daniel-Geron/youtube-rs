@@ -257,7 +257,7 @@ fn web_player(id: &str, account: &crate::auth::Account) -> Result<Info, String> 
         "contentCheckOk": true, "racyCheckOk": true
     });
     let (cookie, auth) = account.headers();
-    let mut r = agent()
+    let mut req = agent()
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .header("Content-Type", "application/json")
         .header("User-Agent", SAFARI_UA)
@@ -267,9 +267,11 @@ fn web_player(id: &str, account: &crate::auth::Account) -> Result<Info, String> 
         .header("X-Origin", crate::auth::ORIGIN)
         .header("X-Goog-AuthUser", "0")
         .header("Cookie", cookie)
-        .header("Authorization", auth)
-        .send(body.to_string())
-        .map_err(|e| e.to_string())?;
+        .header("Authorization", auth);
+    if !account.page_id.is_empty() {
+        req = req.header("X-Goog-PageId", &account.page_id);
+    }
+    let mut r = req.send(body.to_string()).map_err(|e| e.to_string())?;
     if r.status() != 200 {
         return Err(format!("HTTP {}", r.status().as_u16()));
     }
