@@ -131,6 +131,7 @@ Home is then a private subscription feed, stored only on this computer. Subscrib
 | / or Ctrl+L | search |
 | Alt+←, Backspace, mouse back button | back |
 | Page Up / Page Down, Home / End | scroll the page |
+| Ctrl+Plus / Ctrl+Minus, Ctrl+wheel | zoom in / out (Ctrl+0: back to 100 %) |
 | Ctrl+, | settings |
 | ? or F1 | all shortcuts |
 

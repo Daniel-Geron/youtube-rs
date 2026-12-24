@@ -240,6 +240,8 @@ pub struct App {
     pub feed_progress: Option<(usize, usize)>,
     pub feed_unwatched: bool,
     pub settings_dirty: bool,
+    /// how far Ctrl+wheel has turned toward the next zoom level
+    zoom_wheel: f32,
     pub lib_dirty: bool,
     pub last_save: Instant,
     pub images: Images,
@@ -404,6 +406,7 @@ impl App {
             feed_progress: None,
             feed_unwatched: false,
             settings_dirty: false,
+            zoom_wheel: 0.0,
             lib_dirty: false,
             last_save: Instant::now(),
             player: None,
@@ -1995,6 +1998,42 @@ impl App {
 
     // ------------------------------------------------------------------ keyboard
 
+    /// Zoom: Ctrl+plus, minus and 0, and Ctrl+wheel, also while typing.
+    fn zoom(&mut self) {
+        let ctx = self.ctx.clone();
+        let ctrl = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, k));
+        // (egui has these keys too, but it would forget the zoom)
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let old = self.settings.zoom;
+        let mut new = old;
+        if ctrl(Key::Plus) || ctrl(Key::Equals) {
+            new = store::zoom_step(new, true);
+        }
+        if ctrl(Key::Minus) {
+            new = store::zoom_step(new, false);
+        }
+        if ctrl(Key::Num0) {
+            new = 1.0;
+        }
+        let wheel = ctx.input(|i| i.zoom_delta());
+        if wheel != 1.0 && wheel > 0.0 {
+            self.zoom_wheel += wheel.ln();
+            if self.zoom_wheel.abs() > 0.15 {
+                new = store::zoom_step(new, self.zoom_wheel > 0.0);
+                self.zoom_wheel = 0.0;
+            }
+        }
+        if new != old {
+            self.settings.zoom = new;
+            self.settings_dirty = true;
+            self.toast(format!("Zoom: {:.0}%", new * 100.0));
+        }
+        let zoom = if self.settings.zoom.is_finite() { self.settings.zoom.clamp(0.5, 2.0) } else { 1.0 };
+        if ctx.zoom_factor() != zoom {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+
     fn keys(&mut self) {
         let ctx = self.ctx.clone();
         // a text box has the keys; an open menu needs Escape to close itself
@@ -2363,6 +2402,7 @@ impl backend::App for App {
         self.images.poll();
         self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
         self.tick();
+        self.zoom();
         self.keys();
         self.ensure_loaded();
         self.sync_media();
