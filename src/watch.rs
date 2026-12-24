@@ -1326,6 +1326,10 @@ impl App {
         };
         let cur = now.video.id.clone();
         let list = now.list.clone();
+        if !self.queue.is_empty() {
+            self.queue_box(ui, acts);
+            ui.add_space(12.0);
+        }
         if let Some(pl) = &w.playlist {
             egui::Frame::new().stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1408,6 +1412,42 @@ impl App {
             }
         }
         ui.add_space(20.0);
+    }
+
+    /// What you queued, in the order it plays: click one to play it now, × to take it out.
+    fn queue_box(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let queue = self.queue.clone();
+        let mut remove = None;
+        let mut clear = false;
+        egui::Frame::new().stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Queue").font(bold(16.0)).color(p.text));
+                ui.label(egui::RichText::new(format!("{}", queue.len())).color(p.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.link("Clear").clicked() {
+                        clear = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("queue-box").max_height(320.0).show(ui, |ui| {
+                for (i, v) in queue.iter().enumerate() {
+                    self.video_row(ui, v, 100.0, acts, Some(&mut |app: &mut App, ui: &mut Ui, r: Rect| {
+                        if icon_button(ui, Rect::from_min_size(pos2(r.right() - 30.0, r.top()), vec2(28.0, 28.0)), icon::CLOSE, 11.0, app.pal, "Remove from queue").clicked() {
+                            remove = Some(i);
+                        }
+                    }));
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        if clear {
+            self.queue.clear();
+        } else if let Some(i) = remove.filter(|i| *i < self.queue.len()) {
+            self.queue.remove(i);
+        }
     }
 
     /// One row of Shorts between the related videos, with the rest a click away.
@@ -1506,9 +1546,12 @@ impl App {
             let frac = if st.duration > 0.0 { (t / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
             ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w, thick)), 0.0, p.line);
             ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w * frac, thick)), 0.0, p.accent);
-            let g = bidi::galley(ui.painter(), &title, bold(13.5), p.text, w - 140.0, 1);
-            ui.painter().galley(pos2(bidi::draw_x(&g, bar.left() + 12.0, bar.left() + w - 128.0), bar.top() + 12.0), g, p.text);
-            if ui.interact(Rect::from_min_max(bar.min + vec2(8.0, 12.0), pos2(bar.right() - 120.0, bar.bottom())), Id::new("mini-title"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let has_next = self.next_video().is_some();
+            // (room for the buttons on the right: three, or four with Next)
+            let buttons = if has_next { 158.0 } else { 120.0 };
+            let g = bidi::galley(ui.painter(), &title, bold(13.5), p.text, w - buttons - 20.0, 1);
+            ui.painter().galley(pos2(bidi::draw_x(&g, bar.left() + 12.0, bar.left() + w - buttons - 8.0), bar.top() + 12.0), g, p.text);
+            if ui.interact(Rect::from_min_max(bar.min + vec2(8.0, 12.0), pos2(bar.right() - buttons, bar.bottom())), Id::new("mini-title"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 acts.push(Act::Go(Page::Watch));
             }
             ui.painter().text(pos2(bar.left() + 12.0, bar.top() + 34.0), Align2::LEFT_TOP, if st.live && !st.from_start { "● LIVE".to_string() } else { format!("{} / {}", clock(t), clock(st.duration)) }, font(12.0), if st.live && !st.from_start { theme::hex(0xff4e45) } else { p.dim });
@@ -1518,12 +1561,20 @@ impl App {
                 self.close_video();
                 return;
             }
-            if icon_button(ui, Rect::from_center_size(pos2(bar.right() - 60.0, cy), vec2(34.0, 34.0)), if st.paused { icon::PLAY } else { icon::PAUSE }, 15.0, pal, "Play / pause").clicked() {
+            // (Next goes between Close and Play: Close stays in its corner)
+            let mut x = bar.right() - 60.0;
+            if has_next {
+                if icon_button(ui, Rect::from_center_size(pos2(x, cy), vec2(34.0, 34.0)), icon::NEXT, 14.0, pal, "Next (Shift+N)").clicked() {
+                    acts.push(Act::PlayNext);
+                }
+                x -= 38.0;
+            }
+            if icon_button(ui, Rect::from_center_size(pos2(x, cy), vec2(34.0, 34.0)), if st.paused { icon::PLAY } else { icon::PAUSE }, 15.0, pal, "Play / pause").clicked() {
                 if let Some(pl) = &self.player {
                     pl.toggle_pause();
                 }
             }
-            if icon_button(ui, Rect::from_center_size(pos2(bar.right() - 98.0, cy), vec2(34.0, 34.0)), icon::EXPAND, 14.0, pal, "Expand (i)").clicked() {
+            if icon_button(ui, Rect::from_center_size(pos2(x - 38.0, cy), vec2(34.0, 34.0)), icon::EXPAND, 14.0, pal, "Expand (i)").clicked() {
                 acts.push(Act::Go(Page::Watch));
             }
         });

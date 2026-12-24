@@ -69,24 +69,25 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 
 ### Player
 
-- Plays the videos you downloaded, offline too
+- Plays the videos you downloaded, offline too, or any video file you drop on the window
 - Pop-out player, and a mini player while you browse
+- A queue: **Play next** and **Add to queue** on any video's menu
 - Up next countdown when a video ends, with Cancel and Play now
 - The video shrinks into the corner while you read the comments
 - Ambient mode: the video's colors glow around the player, and fill the black bars in full screen
-- Chapters on the seek bar, captions, and resume where you left off
+- Chapters on the seek bar, captions, and resume where you left off (Home offers the video you left partway)
 - Click the clock to see the time left
 - Loud videos turned down to YouTube's loudness target
 - Windows media controls and keyboard media keys
 
 ### Browsing
 
-- Search with suggestions and filters, or paste any YouTube link
+- Search with suggestions and filters, or paste any YouTube link (Ctrl+V works anywhere)
 - Channels, playlists, comments with replies, and endless related videos
 - Searchable history, and Watch later (the clock on a thumbnail, or middle-click)
 - Undo after unsubscribing or removing a video from Watch later or history
 - Downloads with speed and time left, Cancel and Try again
-- A sidebar you can reorder by dragging
+- A sidebar you can reorder by dragging, and the window opens where you left it
 - Right-to-left text, such as Hebrew titles
 
 ## Your account

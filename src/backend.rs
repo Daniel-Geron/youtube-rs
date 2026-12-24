@@ -62,7 +62,8 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
 /// For automated testing only: `YT_SCRIPT="secs:step;secs:step;..."` feeds input to the UI at
 /// those times (seconds after start), since synthetic clicks from another process don't reach
 /// an unfocused window. Steps: `c:x,y` click, `r:x,y` right click, `m:x,y` move, `w:dy` wheel
-/// (points), `d:x,y` / `u:x,y` press / let go (for drags), `k:Key` or `k:ctrl+Key` key press, `t:text` typing, `q` quit. Every step is
+/// (points), `d:x,y` / `u:x,y` press / let go (for drags), `k:Key`, `k:ctrl+Key` or `k:shift+Key`
+/// key press, `t:text` typing, `v:text` pasting, `f:path` a dropped file, `q` quit. Every step is
 /// written to `YT_SCRIPT_LOG` (if set) with the time it ran, to line screenshots up with.
 struct Script {
     start: Instant,
@@ -89,8 +90,9 @@ impl Script {
     }
 
     /// Adds this frame's scripted events; true while more are to come.
-    fn feed(&mut self, ev: &mut Vec<egui::Event>) -> bool {
+    fn feed(&mut self, raw: &mut egui::RawInput) -> bool {
         use egui::{Event, Modifiers, PointerButton, pos2};
+        let ev = &mut raw.events;
         if let Some((p, b)) = self.release.take() {
             ev.push(Event::PointerButton { pos: p, button: b, pressed: false, modifiers: Modifiers::NONE });
             return self.pending();
@@ -133,9 +135,10 @@ impl Script {
                         modifiers: Modifiers::NONE,
                     }),
                     "k" => {
-                        let (mods, name) = match arg.strip_prefix("ctrl+") {
-                            Some(n) => (Modifiers::CTRL, n),
-                            None => (Modifiers::NONE, arg),
+                        let (mods, name) = match (arg.strip_prefix("ctrl+"), arg.strip_prefix("shift+")) {
+                            (Some(n), _) => (Modifiers::CTRL, n),
+                            (_, Some(n)) => (Modifiers::SHIFT, n),
+                            _ => (Modifiers::NONE, arg),
                         };
                         if let Some(key) = egui::Key::from_name(name) {
                             for pressed in [true, false] {
@@ -144,12 +147,28 @@ impl Script {
                         }
                     }
                     "t" => ev.push(Event::Text(arg.to_string())),
+                    "v" => ev.push(Event::Paste(arg.to_string())),
+                    "f" => raw.dropped_files.push(std::sync::Arc::new(TestFile(arg.into()))),
                     "q" => std::process::exit(0),
                     _ => {}
                 }
             }
         }
         self.pending()
+    }
+}
+
+/// A file "dropped" on the window by a test script.
+#[derive(Debug)]
+struct TestFile(std::path::PathBuf);
+
+impl egui::DroppedFile for TestFile {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
     }
 }
 
@@ -194,7 +213,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         let mut raw = gfx.state.take_egui_input(&window);
         raw.viewports.insert(ViewportId::ROOT, gfx.info.clone());
         if let Some(s) = self.script.as_mut() {
-            if s.feed(&mut raw.events) {
+            if s.feed(&mut raw) {
                 let t = Instant::now() + Duration::from_millis(50);
                 self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
             }
@@ -318,6 +337,10 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         };
         set_main_window(&window);
         crate::frame::install(HWND.load(std::sync::atomic::Ordering::Relaxed), &self.ctx);
+        // where it was last time (tests place it themselves)
+        if std::env::var_os("UI_TEST_POS").is_none() {
+            crate::sys::restore_placement();
+        }
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         let state = egui_winit::State::new(

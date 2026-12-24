@@ -183,6 +183,8 @@ pub enum Act {
     /// doesn't play the next video after all
     CancelNext,
     ToggleWatchLater(Video),
+    /// plays after the current video (`true`: before the rest of the queue)
+    Queue(Video, bool),
     /// a video, and whether to stop recommending its whole channel
     NotInterested(Video, bool),
     MarkWatched(String),
@@ -282,6 +284,12 @@ pub struct App {
     pub undo: Option<Undo>,
     /// the video ended and the next one starts in a few seconds (since when)
     pub up_next: Option<Instant>,
+    /// what you asked to play next, in order: before the playlist and autoplay
+    pub queue: Vec<Video>,
+    /// the window's title as last set
+    window_title: String,
+    /// Home's "Continue watching" was closed (until the app is opened again)
+    pub continue_closed: bool,
     /// the next video starts where the last one was (the mini player), instead of opening
     /// the watch page
     keep_page: bool,
@@ -366,6 +374,12 @@ pub fn speed_label(on: bool, speed: f64) -> String {
     if on && (speed - 1.0).abs() >= 0.005 { format!("{speed:.2}×") } else { String::new() }
 }
 
+/// Audio and video files the app plays (as the Downloads page lists them).
+pub fn is_media_file(p: &std::path::Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    matches!(ext.as_str(), "mp3" | "m4a" | "opus" | "ogg" | "wav" | "flac" | "mp4" | "webm" | "mkv" | "mov")
+}
+
 /// For testing the crash log only: `YT_TEST_FAIL=freeze` stops the window for 8 s and `crash`
 /// crashes the app, 8 s after start.
 fn test_failure() {
@@ -443,6 +457,9 @@ impl App {
             toast: None,
             undo: None,
             up_next: None,
+            queue: vec![],
+            window_title: String::new(),
+            continue_closed: false,
             keep_page: false,
             drawer: false,
             show_keys: false,
@@ -1169,6 +1186,7 @@ impl App {
         self.save_position();
         self.report_watch_time();
         let id = video.id.clone();
+        self.queue.retain(|q| q.id != id);
         self.played.retain(|p| *p != id);
         self.played.push(id.clone());
         if self.played.len() > 200 {
@@ -1301,6 +1319,9 @@ impl App {
         if let Some((v, list)) = self.next_videos.last() {
             return Some((v.clone(), list.clone()));
         }
+        if let Some(v) = self.queue.first() {
+            return Some((v.clone(), None));
+        }
         if let Some(pl) = self.playlist.as_ref().filter(|p| now.list.as_ref() == Some(&p.id)) {
             if let Some(i) = pl.videos.iter().position(|v| v.id == now.video.id) {
                 return pl.videos.get(i + 1).map(|v| (v.clone(), Some(pl.id.clone())));
@@ -1417,6 +1438,32 @@ impl App {
                     }
                 });
                 self.toast(format!("Downloading {} as {}", title, if fmt == Format::Mp3 { "MP3" } else { "MP4" }));
+            }
+            Act::Queue(v, next) => {
+                if self.now.is_none() {
+                    // nothing playing: it starts, in the mini player when you browse
+                    self.keep_page = true;
+                    self.play(v, None, None);
+                    self.keep_page = false;
+                    return;
+                }
+                if self.now.as_ref().is_some_and(|n| n.video.id == v.id) {
+                    self.toast("That's playing now");
+                    return;
+                }
+                self.queue.retain(|q| q.id != v.id);
+                let title = self.title_of(&v).into_owned();
+                if next {
+                    self.queue.insert(0, v);
+                } else {
+                    self.queue.push(v);
+                }
+                // looked up ahead when it's the next one, so it starts at once
+                if let Some((n, _)) = self.next_video() {
+                    crate::streams::prefetch(&n.id, Some(&self.settings.ytdl_format()));
+                }
+                let n = self.queue.len();
+                self.toast(if next || n == 1 { format!("Plays next: {title}") } else { format!("Added to queue ({n}): {title}") });
             }
             Act::ToggleWatchLater(v) => {
                 let add = !self.lib.watch_later.iter().any(|w| w.id == v.id);
@@ -2086,6 +2133,12 @@ impl App {
         if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx) {
             return;
         }
+        // Ctrl+V with a YouTube link, outside the search box: open it
+        let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.trim().to_string()) } else { None }));
+        if let Some(link) = pasted.filter(|t| yt::parse_link(t).is_some()) {
+            self.act(Act::Search(link));
+            return;
+        }
         let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
         let shift = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, k));
         let alt = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, k));
@@ -2264,6 +2317,20 @@ impl App {
     fn tick(&mut self) {
         test_failure();
         self.popout_tick();
+        // a video or audio file dropped on the window plays
+        let dropped = self.ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| is_media_file(p)));
+        if let Some(path) = dropped {
+            self.play(Video::from_file(&path), None, None);
+        }
+        // the taskbar and Alt+Tab show what's playing
+        let title = match self.now.as_ref().map(|n| n.video.clone()) {
+            Some(v) if !v.title.is_empty() => format!("{} - {}", self.title_of(&v), crate::sys::TITLE),
+            _ => crate::sys::TITLE.to_string(),
+        };
+        if title != self.window_title {
+            crate::sys::set_title(&title);
+            self.window_title = title;
+        }
         if let Some(p) = &mut self.player {
             p.trim_memory();
         }
@@ -2281,7 +2348,8 @@ impl App {
                 let d = now.video.duration_secs();
                 self.lib.positions.insert(id, (d.max(1.0), d.max(1.0)));
                 self.lib_dirty = true;
-                let in_list = now.list.is_some();
+                // (what you queued plays, whatever the autoplay setting)
+                let in_list = now.list.is_some() || !self.queue.is_empty();
                 if in_list {
                     self.act(Act::PlayNext);
                 } else if self.settings.autoplay && !self.settings.hide_end_suggestions {
@@ -2459,6 +2527,10 @@ impl backend::App for App {
     }
 
     fn on_exit(&mut self) {
+        // (full screen isn't the size to open at next time)
+        if !self.fullscreen {
+            crate::sys::save_placement();
+        }
         self.flush();
         self.player = None;
     }

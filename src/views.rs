@@ -795,6 +795,16 @@ impl App {
             acts.push(Act::Play(v.clone(), None, None));
             ui.close();
         }
+        if self.now.as_ref().is_some_and(|n| n.video.id != v.id) {
+            if ui.button(format!("{}   Play next", icon::NEXT)).clicked() {
+                acts.push(Act::Queue(v.clone(), true));
+                ui.close();
+            }
+            if ui.button(format!("{}   Add to queue", icon::LIST)).clicked() {
+                acts.push(Act::Queue(v.clone(), false));
+                ui.close();
+            }
+        }
         if ui.button(format!("{}   {}", icon::CLOCK, if later { "Remove from Watch later" } else { "Save to Watch later" })).clicked() {
             acts.push(Act::ToggleWatchLater(v.clone()));
             ui.close();
@@ -1187,6 +1197,7 @@ impl App {
                     }
                 });
             });
+            app.continue_card(ui, acts);
         });
         let _ = near_end;
     }
@@ -1226,6 +1237,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Newest first").font(font(12.5)).color(app.pal.dim));
             }
+            app.continue_card(ui, acts);
             if let Some(e) = &error {
                 ui.add_space(30.0);
                 ui.label(egui::RichText::new(e).color(app.pal.accent));
@@ -1233,6 +1245,41 @@ impl App {
         });
         if near_end && has_more {
             self.load_account_feed(kind, true);
+        }
+    }
+
+    /// On Home, while nothing plays: the video you last left partway, to pick it up where you were.
+    fn continue_card(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        if self.now.is_some() || self.continue_closed {
+            return;
+        }
+        let Some(v) = self.lib.history.first().map(|h| h.video.clone()) else { return };
+        let Some(&(pos, dur)) = self.lib.positions.get(&v.id) else { return };
+        if v.live || pos < 30.0 || dur <= 0.0 || pos / dur > 0.95 {
+            return;
+        }
+        let p = self.pal;
+        ui.add_space(14.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), 92.0), Sense::click());
+        let h = hover_fade(ui, resp.id, resp.hovered());
+        ui.painter().rect_filled(r, 12.0, p.surface);
+        if h > 0.0 {
+            ui.painter().rect_filled(r, 12.0, p.hover.gamma_multiply(h));
+        }
+        let th = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(135.0, 76.0));
+        self.thumb(ui, th, &v, 8);
+        let x = th.right() + 14.0;
+        let tw = r.right() - x - 48.0;
+        ui.painter().text(pos2(x, r.top() + 12.0), Align2::LEFT_TOP, "Continue watching", font(12.5), p.dim);
+        let title = self.title_of(&v).into_owned();
+        let g = bidi::galley(ui.painter(), &title, bold(15.0), p.text, tw, 1);
+        ui.painter().galley(pos2(bidi::draw_x(&g, x, x + tw), r.top() + 32.0), g, p.text);
+        ui.painter().text(pos2(x, r.top() + 58.0), Align2::LEFT_TOP, format!("{}  •  {} left", v.channel, crate::watch::clock(dur - pos)), font(12.5), p.dim);
+        let close = icon_button(ui, Rect::from_min_size(pos2(r.right() - 40.0, r.top() + 8.0), vec2(32.0, 32.0)), icon::CLOSE, 12.0, p, "Not now");
+        if close.clicked() {
+            self.continue_closed = true;
+        } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            acts.push(Act::Play(v, Some((pos - 2.0).max(0.0)), None));
         }
     }
 
