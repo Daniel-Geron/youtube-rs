@@ -44,6 +44,8 @@ pub enum Codec {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemePref,
+    /// size of everything in the window (1 = 100 %)
+    pub zoom: f32,
     /// the video's colors glowing around the player and tinting the page
     pub ambient: bool,
     /// the sidebar's rows in the user's order (keys from [`NAV`]; dragged into place)
@@ -113,6 +115,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemePref::Dark,
+            zoom: 1.0,
             quality: 1080,
             codec: Codec::NoAv1,
             audio_only: false,
@@ -158,6 +161,18 @@ impl Default for Settings {
             hide_live: false,
             yt_history: true,
         }
+    }
+}
+
+/// The zoom levels, as browsers have them.
+const ZOOMS: [f32; 11] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// The next zoom level up or down.
+pub fn zoom_step(zoom: f32, up: bool) -> f32 {
+    if up {
+        ZOOMS.iter().copied().find(|z| *z > zoom + 0.01).unwrap_or(2.0)
+    } else {
+        ZOOMS.iter().rev().copied().find(|z| *z < zoom - 0.01).unwrap_or(0.5)
     }
 }
 
@@ -337,6 +352,14 @@ mod tests {
         let csv = "Channel Id,Channel Url,Channel Title\nUCabc,http://www.youtube.com/channel/UCabc,Some Channel\nUCdef,http://www.youtube.com/channel/UCdef,\"Other, Inc\"\n";
         let subs = parse_subscription_file(csv.as_bytes());
         assert_eq!(subs, vec![("UCabc".into(), "Some Channel".into()), ("UCdef".into(), "Other, Inc".into())]);
+    }
+
+    #[test]
+    fn zoom_levels() {
+        assert_eq!((zoom_step(1.0, true), zoom_step(1.0, false)), (1.1, 0.9));
+        assert_eq!((zoom_step(2.0, true), zoom_step(0.5, false)), (2.0, 0.5));
+        // settings saved before there was a zoom
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().zoom, 1.0);
     }
 
     #[test]

@@ -1021,12 +1021,13 @@ impl App {
         let gap = 16.0;
         let avail = ui.available_width() - pad * 2.0;
         let min_w = 250.0;
-        let cols = (((avail + gap) / (min_w + gap)).floor() as usize).clamp(1, 6);
+        // (6 across at most, but on very wide windows more, so the cards don't get huge)
+        let cols = (((avail + gap) / (min_w + gap)).floor() as usize).clamp(1, 6).max((avail / 420.0) as usize);
         let card_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
         let row_h = card_w * 9.0 / 16.0 + 112.0;
         let rows = videos.len().div_ceil(cols);
         // the Shorts shelf
-        let n_shorts = (((avail + gap) / (150.0 + gap)).floor() as usize).clamp(2, 8).min(shorts.len());
+        let n_shorts = (((avail + gap) / (150.0 + gap)).floor() as usize).clamp(2, 8).max((avail / 300.0) as usize).min(shorts.len());
         let short_w = (avail - gap * (n_shorts as f32 - 1.0)) / n_shorts.max(1) as f32;
         let shelf_after = rows.min(2);
         let shelf_h = if n_shorts == 0 { 0.0 } else { 56.0 + short_w * 16.0 / 9.0 + 102.0 };
@@ -2147,6 +2148,19 @@ impl App {
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Zoom");
+                        if ui.button("  -  ").clicked() {
+                            s.zoom = crate::store::zoom_step(s.zoom, false);
+                        }
+                        ui.label(format!("{:.0}%", s.zoom * 100.0));
+                        if ui.button("  +  ").clicked() {
+                            s.zoom = crate::store::zoom_step(s.zoom, true);
+                        }
+                        if s.zoom != 1.0 && ui.button("Reset").clicked() {
+                            s.zoom = 1.0;
+                        }
+                    });
                     ui.checkbox(&mut s.ambient, "Ambient mode: the video's colors glow around the player");
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Drag the sidebar's items to reorder them.").color(p.dim));
@@ -2583,6 +2597,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("/ or Ctrl+L or Ctrl+K", "search"),
     ("Alt+← / Backspace", "back (or the mouse's back button)"),
     ("Page Up / Page Down", "scroll the page"),
+    ("Ctrl+Plus / Ctrl+Minus", "zoom (or Ctrl+wheel)"),
+    ("Ctrl+0", "normal zoom"),
     ("Ctrl+,", "settings"),
     ("? or F1", "these shortcuts"),
 ];

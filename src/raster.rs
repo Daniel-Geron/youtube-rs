@@ -92,8 +92,9 @@ fn blend(dst: u32, s: [u8; 4]) -> u32 {
 impl Texture {
     #[inline(always)]
     fn sample(&self, u: f32, v: f32) -> [u8; 4] {
-        let x = ((u * self.w as f32) as isize).clamp(0, self.w as isize - 1) as usize;
-        let y = ((v * self.h as f32) as isize).clamp(0, self.h as isize - 1) as usize;
+        // (the bit extra: halfway between two texels, always the same one)
+        let x = ((u * self.w as f32 + 0.02) as isize).clamp(0, self.w as isize - 1) as usize;
+        let y = ((v * self.h as f32 + 0.02) as isize).clamp(0, self.h as isize - 1) as usize;
         self.px[y * self.w + x]
     }
 }
@@ -293,6 +294,14 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
             Grad { texel, white: texel == [255; 4], step }
         });
 
+        // The same edges measured from near the triangle: far from the top left, e is too coarse
+        // to tell which texel a pixel shows. (Which pixels are inside still goes by e, so that
+        // triangles sharing an edge agree.)
+        let near = [a.x.floor(), a.y.floor()];
+        let moved = |p: &V| V { x: p.x - near[0], y: p.y - near[1], ..*p };
+        let (na, nb, nc) = (moved(&a), moved(&b), moved(&c));
+        let ne = [edge(&nb, &nc), edge(&nc, &na), edge(&na, &nb)];
+
         for y in miny..maxy {
             let py = y as f32 + 0.5;
             // Find the span [lo, hi) of x where all edge functions are >= 0.
@@ -383,7 +392,8 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
                 continue;
             }
             for x in first..=last {
-                let (w0, w1, w2) = weights(x);
+                let (nx, ny) = (x as f32 + 0.5 - near[0], py - near[1]);
+                let [w0, w1, w2] = ne.map(|(ea, eb, ec)| ea * nx + eb * ny + ec);
                 let src = match solid_px {
                     Some(s) => s,
                     None => {
@@ -455,6 +465,38 @@ mod tests {
             buf
         };
         assert!(run(true) == run(false), "banded render differs from a single pass");
+    }
+
+    /// Text at a zoom that puts it between pixels, far from the top left (a wide screen): each
+    /// of its pixel columns and rows shows once, none skipped or doubled.
+    #[test]
+    fn textures_keep_every_column() {
+        let (tw, th) = (64usize, 64usize);
+        let px = (0..tw * th).map(|i| Color32::from_rgb((i % tw) as u8, (i / tw) as u8, 9)).collect();
+        let mut tex = Textures::default();
+        tex.set(TextureId::Managed(0), &ImageDelta::full(egui::ColorImage::new([tw, th], px), Default::default()));
+        let (w, h) = (5120usize, 1400usize);
+        let ppp = 1.05;
+        let mut buf = vec![0u32; w * h];
+        for k in 0..64 {
+            let (x, y) = (5000.0 + k as f32 / 16.0, 1340.0 + k as f32 / 16.0);
+            let (gw, gh) = (7.0, 12.0);
+            let mut mesh = egui::Mesh::default();
+            let uv = Rect::from_min_max(pos2(20.0 / tw as f32, 30.0 / th as f32), pos2((20.0 + gw) / tw as f32, (30.0 + gh) / th as f32));
+            mesh.add_rect_with_uv(Rect::from_min_size(pos2(x / ppp, y / ppp), egui::vec2(gw / ppp, gh / ppp)), uv, Color32::WHITE);
+            let clip_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32));
+            buf.fill(0);
+            paint_region(&mut Target { buf: &mut buf, w, h }, &tex, &[ClippedPrimitive { clip_rect, primitive: Primitive::Mesh(mesh) }], ppp, [0.0, 0.0]);
+            let at = |x: usize, y: usize| buf[y * w + x];
+            // (inside the edges, which may go either way)
+            for yy in y as usize + 1..y as usize + 10 {
+                for xx in x as usize + 1..x as usize + 5 {
+                    let (c, right, below) = (at(xx, yy), at(xx + 1, yy), at(xx, yy + 1));
+                    assert_eq!((right >> 16) as i32 - (c >> 16) as i32, 1, "columns at {xx},{yy} of {x},{y}");
+                    assert_eq!((below >> 8 & 0xff) as i32 - (c >> 8 & 0xff) as i32, 1, "rows at {xx},{yy} of {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]
