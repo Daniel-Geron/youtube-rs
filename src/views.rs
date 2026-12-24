@@ -1243,7 +1243,9 @@ impl App {
                 ui.label(egui::RichText::new(e).color(app.pal.accent));
             }
         });
-        if near_end && has_more {
+        if !near_end {
+            self.feeds[kind].left_the_end();
+        } else if has_more {
             self.load_account_feed(kind, true);
         }
     }
