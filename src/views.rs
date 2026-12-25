@@ -1215,7 +1215,7 @@ impl App {
         let f = &self.feeds[kind];
         let all: Vec<Video> = f.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v) } else { None }).filter(|v| self.show_video(v, !subs)).cloned().collect();
         let (shorts, videos): (Vec<Video>, Vec<Video>) = all.into_iter().partition(|v| v.short);
-        let (loading, error, has_more) = (f.loading, f.error.clone(), f.page.cont.is_some());
+        let (loading, error, has_more) = (f.loading, f.error.clone(), f.has_more(kind));
         let near_end = self.video_grid(ui, if subs { "acct-subs" } else { "acct-recs" }, &videos, &shorts, acts, true, has_more && !videos.is_empty(), loading, &mut |app, ui, acts| {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -1246,7 +1246,9 @@ impl App {
                 ui.label(egui::RichText::new(e).color(app.pal.accent));
             }
         });
-        if near_end && has_more {
+        if !near_end {
+            self.feeds[kind].left_the_end();
+        } else if has_more {
             self.load_account_feed(kind, true);
         }
     }

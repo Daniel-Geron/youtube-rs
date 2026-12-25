@@ -876,6 +876,14 @@ pub fn home() -> Result<Page, String> {
     browse_feed("FEwhat_to_watch")
 }
 
+/// The videos YouTube suggests next to a video. (Its next page isn't a feed's: no token.)
+pub fn related(id: &str) -> Result<Page, String> {
+    let mut page = watch(id, None)?.related;
+    page.cont = None;
+    dedupe(&mut page);
+    Ok(page)
+}
+
 /// Latest videos from your subscriptions, as YouTube lists them (signed in).
 pub fn subscriptions_feed() -> Result<Page, String> {
     browse_feed("FEsubscriptions")
@@ -1440,6 +1448,25 @@ mod live_tests {
         let page = super::home().unwrap();
         assert!(!page.items.is_empty());
         eprintln!("home: {} items, me: {:?}", page.items.len(), super::me().map(|m| m.handle.len()));
+    }
+
+    /// Going from related videos to theirs keeps finding new ones. Hits YouTube.
+    #[test]
+    #[ignore]
+    fn related_goes_on() {
+        let mut ids = vec!["dQw4w9WgXcQ".to_string()];
+        for n in 0..8 {
+            let before = ids.len();
+            for i in super::related(&ids[n].clone()).unwrap().items {
+                if let super::Item::Video(v) = i {
+                    if !ids.contains(&v.id) {
+                        ids.push(v.id);
+                    }
+                }
+            }
+            eprintln!("{n}: {} new", ids.len() - before);
+        }
+        assert!(ids.len() > 60, "only {}", ids.len());
     }
 
     /// A long playlist pages past its first 100 videos. Hits YouTube.

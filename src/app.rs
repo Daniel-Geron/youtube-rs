@@ -113,6 +113,16 @@ pub struct AccountFeed {
     pub loaded_at: Option<Instant>,
     /// last frame it was on screen
     pub shown_at: Option<Instant>,
+    /// loading more failed this many times in a row
+    fails: u32,
+    /// this many pages in a row had nothing new to show
+    dry: u32,
+    /// recommendations: YouTube's list ended, and was asked for again
+    past_end: bool,
+    /// recommendations: the videos whose related ones were added since
+    seeds: std::collections::HashSet<String>,
+    /// not to load more before this
+    retry_at: Option<Instant>,
 }
 
 impl AccountFeed {
@@ -130,6 +140,97 @@ impl AccountFeed {
             Some(t) => returning && t.elapsed() > Duration::from_secs(5 * 60),
         }
     }
+
+    /// Whether scrolling to the end loads more. The recommendations don't end (see
+    /// `next_page`), but they do stop when nothing new comes for a while.
+    pub fn has_more(&self, kind: usize) -> bool {
+        if kind != FEED_RECS {
+            return self.page.cont.is_some();
+        }
+        self.loaded_at.is_some() && !self.page.items.is_empty() && !self.gave_up()
+    }
+
+    fn gave_up(&self) -> bool {
+        self.fails >= 5 || self.dry >= MAX_DRY
+    }
+
+    /// What to say when recommendations stop.
+    fn end_note(&self) -> &'static str {
+        if self.fails > 0 { "Couldn't load more videos. Scroll up and back down to try again." } else { "No more new videos right now." }
+    }
+
+    /// Scrolled away from the end: coming back to it tries again.
+    pub fn left_the_end(&mut self) {
+        if self.gave_up() {
+            (self.fails, self.dry, self.retry_at) = (0, 0, None);
+        }
+    }
+
+    /// Where more comes from: the list's next page; for recommendations past the last one, the
+    /// list from the top again (YouTube picks anew), then what's related to the videos in it.
+    fn next_page(&mut self, kind: usize) -> Option<More> {
+        if let Some(t) = &self.page.cont {
+            return Some(More::Token(t.clone()));
+        }
+        if kind != FEED_RECS {
+            return None;
+        }
+        if !self.past_end {
+            self.past_end = true;
+            return Some(More::Home);
+        }
+        let id = self.page.items.iter().find_map(|i| if let Item::Video(v) = i { (!v.short && !self.seeds.contains(&v.id)).then(|| v.id.clone()) } else { None });
+        let Some(id) = id else {
+            // every one was used: the end after all
+            self.dry = MAX_DRY;
+            return None;
+        };
+        self.seeds.insert(id.clone());
+        Some(More::Related(id))
+    }
+
+    fn video_ids(&self) -> std::collections::HashSet<String> {
+        self.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect()
+    }
+
+    /// Adds the next page, without the videos already there; `fresh`: some of it will show
+    /// (it's not all hidden by the settings). After a failure it's tried again a bit later.
+    fn add_more(&mut self, kind: usize, r: Result<yt::Page, String>, fresh: bool) {
+        self.retry_at = None;
+        match r {
+            Ok(p) => {
+                self.fails = 0;
+                self.dry = if fresh { 0 } else { self.dry + 1 };
+                let ids = self.video_ids();
+                self.page.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
+                // the same list again, or page after page of hidden videos: on to the next source
+                let stuck = kind == FEED_RECS && !fresh && (self.past_end || self.dry >= 5);
+                self.page.cont = p.cont.filter(|_| !stuck);
+                if kind == FEED_SUBS {
+                    newest_first(&mut self.page.items);
+                }
+            }
+            Err(_) => {
+                self.fails += 1;
+                // the place in the list may have expired
+                if self.fails >= 4 {
+                    self.page.cont = None;
+                }
+                self.retry_at = Some(Instant::now() + Duration::from_secs(1 << self.fails.min(4)));
+            }
+        }
+    }
+}
+
+/// Pages in a row with nothing new before recommendations stop.
+const MAX_DRY: u32 = 12;
+
+/// Where a feed's next videos come from.
+#[derive(Debug, PartialEq)]
+enum More {
+    Token(String),
+    Home,
+    Related(String),
 }
 
 pub enum Msg {
@@ -1112,11 +1213,22 @@ impl App {
         if f.loading || (more && f.more_loading) {
             return;
         }
-        let token = if more {
-            match f.page.cont.clone() {
-                Some(t) => Some(t),
-                None => return,
+        if more {
+            if !f.has_more(kind) {
+                return;
             }
+            if let Some(wait) = f.retry_at.and_then(|t| t.checked_duration_since(Instant::now())).filter(|w| !w.is_zero()) {
+                self.ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        let next = if more {
+            let Some(n) = f.next_page(kind) else {
+                let note = f.end_note();
+                self.toast(note);
+                return;
+            };
+            Some(n)
         } else {
             None
         };
@@ -1128,8 +1240,10 @@ impl App {
         }
         let turn = self.account_turn;
         spawn(&self.tx, &self.wake, move || {
-            let r = match token {
-                Some(t) => yt::more("browse", &t),
+            let r = match next {
+                Some(More::Token(t)) => yt::more("browse", &t),
+                Some(More::Home) => yt::home(),
+                Some(More::Related(id)) => yt::related(&id),
                 None => match kind {
                     FEED_SUBS => yt::subscriptions_feed(),
                     FEED_HISTORY => yt::history_feed(),
@@ -1989,22 +2103,24 @@ impl App {
                 }
             }
             Msg::Account(_, kind, more, r) => {
-                let f = &mut self.feeds[kind];
                 if more {
+                    let ids = self.feeds[kind].video_ids();
+                    let fresh = r.as_ref().is_ok_and(|p| p.items.iter().any(|i| matches!(i, Item::Video(v) if !v.short && !ids.contains(&v.id) && self.show_video(v, kind == FEED_RECS))));
+                    let f = &mut self.feeds[kind];
                     f.more_loading = false;
-                } else {
-                    f.loading = false;
-                    f.loaded_at = Some(Instant::now());
-                }
-                match r {
-                    Ok(p) if more => {
-                        let ids: std::collections::HashSet<String> = f.page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
-                        f.page.items.extend(p.items.into_iter().filter(|i| !matches!(i, Item::Video(v) if ids.contains(&v.id))));
-                        f.page.cont = p.cont;
-                        if kind == FEED_SUBS {
-                            newest_first(&mut f.page.items);
-                        }
+                    f.add_more(kind, r, fresh);
+                    if kind == FEED_RECS && f.gave_up() {
+                        let note = f.end_note();
+                        self.toast(note);
                     }
+                    return;
+                }
+                let f = &mut self.feeds[kind];
+                f.loading = false;
+                f.loaded_at = Some(Instant::now());
+                (f.fails, f.dry, f.retry_at, f.past_end) = (0, 0, None, false);
+                f.seeds.clear();
+                match r {
                     Ok(mut p) => {
                         if kind == FEED_SUBS {
                             newest_first(&mut p.items);
@@ -2014,7 +2130,6 @@ impl App {
                         }
                         f.page = p;
                     }
-                    Err(_) if more => f.page.cont = None,
                     Err(e) => f.error = Some(e),
                 }
             }
@@ -2640,6 +2755,70 @@ pub fn newest_first(items: &mut [Item]) {
         }
         _ => (1, 0),
     });
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    fn page(ids: &[&str], cont: Option<&str>) -> yt::Page {
+        yt::Page { items: ids.iter().map(|id| Item::Video(Video { id: id.to_string(), ..Default::default() })).collect(), cont: cont.map(str::to_string) }
+    }
+
+    fn feed(cont: Option<&str>) -> AccountFeed {
+        AccountFeed { page: page(&["a", "b"], cont), loaded_at: Some(Instant::now()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_failure_keeps_the_place() {
+        let mut f = feed(Some("t"));
+        f.add_more(FEED_SUBS, Err("network".into()), false);
+        assert_eq!(f.page.cont.as_deref(), Some("t"));
+        assert!(f.has_more(FEED_SUBS) && f.retry_at.is_some());
+        f.add_more(FEED_SUBS, Ok(page(&["c"], Some("t2"))), true);
+        assert_eq!((f.page.items.len(), f.page.cont.as_deref(), f.retry_at), (3, Some("t2"), None));
+        // it does stop when it never works
+        for _ in 0..4 {
+            f.add_more(FEED_SUBS, Err("network".into()), false);
+        }
+        assert!(!f.has_more(FEED_SUBS));
+    }
+
+    #[test]
+    fn recommendations_go_on_past_the_last_page() {
+        let mut f = feed(None);
+        assert!(f.has_more(FEED_RECS) && !f.has_more(FEED_SUBS));
+        assert_eq!(f.next_page(FEED_RECS), Some(More::Home));
+        // the same list again: not followed to its end, but on to related videos
+        f.add_more(FEED_RECS, Ok(page(&["a", "b"], Some("again"))), false);
+        assert_eq!((f.page.items.len(), f.page.cont.as_deref()), (2, None));
+        assert_eq!(f.next_page(FEED_RECS), Some(More::Related("a".into())));
+        f.add_more(FEED_RECS, Ok(page(&["b", "c"], None)), true);
+        assert_eq!((f.page.items.len(), f.dry), (3, 0));
+        // each video once, the ones added too
+        assert_eq!(f.next_page(FEED_RECS), Some(More::Related("b".into())));
+        assert_eq!(f.next_page(FEED_RECS), Some(More::Related("c".into())));
+        assert_eq!(f.next_page(FEED_RECS), None);
+        assert!(!f.has_more(FEED_RECS));
+        assert!(f.end_note().starts_with("No more"));
+    }
+
+    #[test]
+    fn recommendations_stop_when_nothing_new_comes() {
+        for r in [Ok(page(&["a"], Some("more"))), Err("network".to_string())] {
+            let mut f = feed(Some("t"));
+            let note = if r.is_ok() { "No more" } else { "Couldn't" };
+            let mut n = 0;
+            while f.has_more(FEED_RECS) {
+                n += 1;
+                assert!(n < 20, "never stops");
+                f.add_more(FEED_RECS, r.clone(), false);
+            }
+            assert!(f.end_note().starts_with(note));
+            f.left_the_end();
+            assert!(f.has_more(FEED_RECS) && f.retry_at.is_none());
+        }
+    }
 }
 
 #[cfg(test)]
