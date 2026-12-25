@@ -3,6 +3,7 @@
 
 mod app;
 mod auth;
+mod autoscroll;
 mod backend;
 mod bezel;
 mod bidi;

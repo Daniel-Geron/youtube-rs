@@ -132,6 +132,7 @@ Home is then a private subscription feed, stored only on this computer. Subscrib
 | Shift+N / Shift+P | next / previous video |
 | / or Ctrl+L | search |
 | Alt+←, Backspace, mouse back button | back |
+| Middle-click, or hold and drag | scroll with the mouse (on a video card only hold and drag; a click saves to Watch later) |
 | Page Up / Page Down, Home / End | scroll the page |
 | Ctrl+Plus / Ctrl+Minus, Ctrl+wheel | zoom in / out (Ctrl+0: back to 100 %) |
 | Ctrl+, | settings |

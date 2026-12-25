@@ -57,13 +57,15 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     frame_start: Instant,
     clear_color: u32,
     script: Option<Script>,
+    autoscroll: crate::autoscroll::AutoScroll,
 }
 
 /// For automated testing only: `YT_SCRIPT="secs:step;secs:step;..."` feeds input to the UI at
 /// those times (seconds after start), since synthetic clicks from another process don't reach
-/// an unfocused window. Steps: `c:x,y` click, `r:x,y` right click, `m:x,y` move, `w:dy` wheel
-/// (points), `d:x,y` / `u:x,y` press / let go (for drags), `k:Key`, `k:ctrl+Key` or `k:shift+Key`
-/// key press, `t:text` typing, `v:text` pasting, `f:path` a dropped file, `q` quit. Every step is
+/// an unfocused window. Steps: `c:x,y` click, `r:x,y` right click, `b:x,y` middle click, `m:x,y`
+/// move, `w:dy` wheel (points), `d:x,y` / `u:x,y` press / let go (for drags; `bd` / `bu` with the
+/// middle button), `k:Key`, `k:ctrl+Key` or `k:shift+Key` key press, `t:text` typing, `v:text`
+/// pasting, `f:path` a dropped file, `q` quit. Every step is
 /// written to `YT_SCRIPT_LOG` (if set) with the time it ran, to line screenshots up with.
 struct Script {
     start: Instant,
@@ -113,19 +115,24 @@ impl Script {
                     pos2(it.next().unwrap_or(0.0), it.next().unwrap_or(0.0))
                 };
                 match kind {
-                    "c" | "r" => {
+                    "c" | "r" | "b" => {
                         let p = xy();
-                        let b = if kind == "c" { PointerButton::Primary } else { PointerButton::Secondary };
+                        let b = match kind {
+                            "c" => PointerButton::Primary,
+                            "r" => PointerButton::Secondary,
+                            _ => PointerButton::Middle,
+                        };
                         ev.push(Event::PointerMoved(p));
                         ev.push(Event::PointerButton { pos: p, button: b, pressed: true, modifiers: Modifiers::NONE });
                         self.release = Some((p, b));
                     }
                     "m" => ev.push(Event::PointerMoved(xy())),
                     // press and hold / let go (drags: `d`, then `m` steps, then `u`)
-                    "d" | "u" => {
+                    "d" | "u" | "bd" | "bu" => {
                         let p = xy();
+                        let button = if kind.starts_with('b') { PointerButton::Middle } else { PointerButton::Primary };
                         ev.push(Event::PointerMoved(p));
-                        ev.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: kind == "d", modifiers: Modifiers::NONE });
+                        ev.push(Event::PointerButton { pos: p, button, pressed: kind.ends_with('d'), modifiers: Modifiers::NONE });
                     }
                     "w" => ev.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
@@ -200,6 +207,7 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
         frame_start: Instant::now(),
         clear_color: 0,
         script: Script::from_env(),
+        autoscroll: Default::default(),
     };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())
 }
@@ -218,11 +226,17 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
                 self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
             }
         }
+        if self.autoscroll.filter(&self.ctx, &mut raw.events) {
+            window.request_redraw();
+        }
 
         let t_ui = Instant::now();
+        let autoscroll = &self.autoscroll;
         let mut full = self.ctx.run_ui(raw, |ui| {
+            autoscroll.scroll(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
+            autoscroll.show(ui.ctx());
         });
 
         gfx.state.handle_platform_output(&window, full.platform_output);
