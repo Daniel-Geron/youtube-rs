@@ -2,7 +2,7 @@
 //! watch page (see `watch.rs`).
 
 use crate::app::{Act, App, ChannelPage, FEED_HISTORY, FEED_PLAYLISTS, FEED_RECS, Page, PlaylistPage, SearchPage, Undo};
-use crate::bidi;
+use crate::bidi::{self, Tip};
 use crate::ext::{Category, SegAction};
 use crate::feed;
 use crate::store::{Codec, ThemePref};
@@ -226,15 +226,15 @@ impl App {
                 ui.painter().circle_stroke(ar.center(), 18.0, Stroke::new(2.0, p.line));
             }
             self.avatar(ui, ar, &me.avatar, &me.name);
-            let resp = resp.on_hover_text(&me.name);
+            let resp = resp.tip(&me.name);
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(240.0);
                 ui.horizontal(|ui| {
                     let (ar, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
                     self.avatar(ui, ar, &me.avatar, &me.name);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&me.name).font(bold(15.0)).color(p.text));
-                        ui.label(egui::RichText::new(&me.handle).color(p.dim));
+                        bidi::label(ui, egui::RichText::new(&me.name).font(bold(15.0)).color(p.text));
+                        bidi::label(ui, egui::RichText::new(&me.handle).color(p.dim));
                     });
                 });
                 ui.separator();
@@ -478,7 +478,7 @@ impl App {
                             self.avatar(ui, ar, &n.avatar, "");
                             let tx = r.left() + 52.0;
                             let gh = g.size().y;
-                            ui.painter().galley(pos2(tx, r.top() + 6.0), g, p.text);
+                            ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top() + 6.0), g, p.text);
                             ui.painter().text(pos2(tx, r.top() + 8.0 + gh), Align2::LEFT_TOP, &n.when, font(12.0), p.dim);
                             if thumb_w > 0.0 {
                                 let th = Rect::from_min_size(pos2(r.right() - thumb_w - 4.0, r.top() + 6.0), vec2(thumb_w, thumb_w * 9.0 / 16.0));
@@ -788,12 +788,13 @@ impl App {
                 ui.set_max_width((screen.width() - 40.0).min(520.0));
                 let fg = if p.dark { theme::hex(0x0f0f0f) } else { theme::hex(0xf1f1f1) };
                 let text = egui::RichText::new(msg).color(fg).font(font(14.0));
+                ui.style_mut().interaction.selectable_labels = false;
                 if !undo {
-                    ui.label(text);
+                    bidi::label(ui, text);
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(text).selectable(false));
+                    bidi::label(ui, text);
                     ui.add_space(14.0);
                     let link = if p.dark { theme::hex(0x065fd4) } else { theme::hex(0x3ea6ff) };
                     if ui.add(egui::Button::new(egui::RichText::new("Undo").font(bold(14.0)).color(link)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1160,8 +1161,8 @@ impl App {
         self.avatar(ui, av, &c.avatar, &c.name);
         let tx = r.left() + 380.0;
         line_at(ui, pos2(tx, r.top() + 30.0), &c.name, bold(18.0), p.text, r.right() - tx - 150.0);
-        let sub = [c.handle.as_str(), c.subs.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" • ");
-        ui.painter().text(pos2(tx, r.top() + 60.0), Align2::LEFT_TOP, sub, font(13.0), p.dim);
+        let sub = [bidi::isolate(&c.handle), c.subs.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" • ");
+        bidi::text(ui.painter(), pos2(tx, r.top() + 60.0), Align2::LEFT_TOP, sub, font(13.0), p.dim);
         let subbed = self.lib.subscribed(&c.id);
         let at = pos2(r.right() - 10.0 - subscribe_w(subbed), r.center().y - 18.0);
         let (br, sub) = subscribe_button(ui, at, 36.0, subbed, p);
@@ -1200,7 +1201,7 @@ impl App {
         let gh = g.size().y;
         ui.painter().galley(pos2(bidi::draw_x(&g, tx, r.right()), r.top()), g, p.text);
         let sub = if pl.mix { "Mix".to_string() } else { pl.channel.clone() };
-        ui.painter().text(pos2(tx, r.top() + gh + 6.0), Align2::LEFT_TOP, sub, font(13.0), p.dim);
+        bidi::text(ui.painter(), pos2(tx, r.top() + gh + 6.0), Align2::LEFT_TOP, sub, font(13.0), p.dim);
         if resp.clicked() {
             acts.push(Act::Playlist(pl.id.clone()));
         }
@@ -1227,7 +1228,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         let tw = ui.available_width();
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&post.author).font(bold(13.0)).color(p.text));
+                            bidi::label(ui, egui::RichText::new(&post.author).font(bold(13.0)).color(p.text));
                             ui.label(egui::RichText::new(&post.published).font(font(12.5)).color(p.dim));
                         });
                         if !post.text.is_empty() {
@@ -1711,7 +1712,8 @@ impl App {
         let title = self.title_of(&v).into_owned();
         let g = bidi::galley(ui.painter(), &title, bold(15.0), p.text, tw, 1);
         ui.painter().galley(pos2(bidi::draw_x(&g, x, x + tw), r.top() + 32.0), g, p.text);
-        ui.painter().text(pos2(x, r.top() + 58.0), Align2::LEFT_TOP, format!("{}  •  {} left", v.channel, crate::watch::clock(dur - pos)), font(12.5), p.dim);
+        let left = format!("{}  •  {} left", bidi::isolate(&v.channel), crate::watch::clock(dur - pos));
+        bidi::text(ui.painter(), pos2(x, r.top() + 58.0), Align2::LEFT_TOP, left, font(12.5), p.dim);
         let close = icon_button(ui, Rect::from_min_size(pos2(r.right() - 40.0, r.top() + 8.0), vec2(32.0, 32.0)), icon::CLOSE, 12.0, p, "Not now");
         if close.clicked() {
             self.continue_closed = true;
@@ -2098,7 +2100,7 @@ impl App {
                 let gw = g.size().x;
                 let dr = Rect::from_min_size(pos2(tx, y), vec2(gw + more_w, 20.0));
                 let dresp = ui.interact(dr, about_id.with("open"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().galley(pos2(tx, y), g, p.dim);
+                ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + gw), y), g, p.dim);
                 ui.painter().text(pos2(tx + gw + 6.0, y), Align2::LEFT_TOP, "...more", bold(14.0), p.text);
                 if dresp.clicked() {
                     ui.data_mut(|d| d.insert_temp(about_id, true));
@@ -2111,7 +2113,7 @@ impl App {
                 ui.painter().text(pos2(tx, y + 9.0), Align2::LEFT_CENTER, icon::LINK, icon_font(13.0), p.dim);
                 let lr = Rect::from_min_size(pos2(tx + 20.0, y), vec2(lw, 20.0));
                 let lresp = ui.interact(lr, about_id.with("link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
-                ui.painter().text(lr.min, Align2::LEFT_TOP, label, bold(14.0), p.link);
+                bidi::text(ui.painter(), lr.min, Align2::LEFT_TOP, label, bold(14.0), p.link);
                 if lresp.clicked() {
                     acts.push(Act::Browser(url.clone()));
                 }
@@ -2150,7 +2152,7 @@ impl App {
                 let modal = egui::Modal::new(about_id.with("modal")).show(ui.ctx(), |ui| {
                     ui.set_width(560.0_f32.min(ui.ctx().content_rect().width() - 80.0));
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&info.name).font(bold(20.0)).color(p.text));
+                        bidi::label(ui, egui::RichText::new(&info.name).font(bold(20.0)).color(p.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (cr, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
                             if icon_button(ui, cr, icon::CLOSE, 12.0, p, "Close").clicked() {
@@ -2180,9 +2182,9 @@ impl App {
                             ui.add_space(4.0);
                             for (title, label, url) in &full {
                                 if !title.is_empty() {
-                                    ui.label(egui::RichText::new(title).font(font(14.0)).color(p.text));
+                                    bidi::label(ui, egui::RichText::new(title).font(font(14.0)).color(p.text));
                                 }
-                                if ui.link(egui::RichText::new(label).font(font(14.0)).color(p.link)).on_hover_text(url).clicked() {
+                                if ui.link(bidi::wt(ui, egui::RichText::new(label).font(font(14.0)).color(p.link))).on_hover_text(url).clicked() {
                                     acts.push(Act::Browser(url.clone()));
                                 }
                                 ui.add_space(6.0);
@@ -2251,7 +2253,7 @@ impl App {
                 // search within the channel
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(icon::SEARCH).font(icon_font(14.0)).color(if tab == ChannelTab::Search { p.text } else { p.dim }));
-                let te = ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search this channel").desired_width(200.0));
+                let te = bidi::text_edit(ui, &mut query, font(14.0), false, "search-channel", |t| t.hint_text("Search this channel").desired_width(200.0));
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !query.trim().is_empty() {
                     new_search = Some(query.trim().to_string());
                 }
@@ -2462,7 +2464,7 @@ impl App {
                 self.thumb(&mut c, th, first, 12);
                 c.add_space(14.0);
             }
-            c.add(egui::Label::new(egui::RichText::new(&title).font(bold(24.0)).color(p.text)).wrap());
+            bidi::label(&mut c, egui::RichText::new(&title).font(bold(24.0)).color(p.text));
             c.add_space(4.0);
             c.label(egui::RichText::new(&count).color(p.dim));
             c.add_space(12.0);
@@ -2470,7 +2472,7 @@ impl App {
             if !desc.is_empty() {
                 c.add_space(14.0);
                 egui::ScrollArea::vertical().id_salt(("pl-desc", &id)).auto_shrink([false, true]).show(&mut c, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&desc).font(font(13.5)).color(p.dim)).wrap());
+                    bidi::label(ui, egui::RichText::new(&desc).font(font(13.5)).color(p.dim));
                 });
             }
             self.pal = saved_pal;
@@ -2491,7 +2493,7 @@ impl App {
                         let w = (ui.available_width() - 24.0).min(1000.0);
                         ui.set_width(w);
                         ui.add_space(20.0);
-                        ui.label(egui::RichText::new(&title).font(bold(26.0)).color(p.text));
+                        bidi::label(ui, egui::RichText::new(&title).font(bold(26.0)).color(p.text));
                         ui.label(egui::RichText::new(&count).color(p.dim));
                         ui.add_space(8.0);
                         self.playlist_buttons(ui, &videos, &id, acts);
@@ -2585,7 +2587,7 @@ impl App {
                     if ui.button(format!("{}  Clear all", icon::DELETE)).clicked() {
                         clear = true;
                     }
-                    ui.add(egui::TextEdit::singleline(q).hint_text("Search history").desired_width(220.0));
+                    bidi::text_edit(ui, q, font(14.0), false, "search-history", |t| t.hint_text("Search history").desired_width(220.0));
                 });
             });
             if to_account {
@@ -2667,7 +2669,7 @@ impl App {
                 ui.label(egui::RichText::new(plural(subs.len(), "channel")).color(p.dim));
                 if subs.len() > 8 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.subs_filter).hint_text("Find a channel").desired_width(220.0));
+                        bidi::text_edit(ui, &mut self.subs_filter, font(14.0), false, "find-channel", |t| t.hint_text("Find a channel").desired_width(220.0));
                     });
                 }
             });
@@ -2747,7 +2749,7 @@ impl App {
                     } else if ui.button(format!("{}  Refresh", icon::REFRESH)).clicked() {
                         acts.push(Act::RefreshAccount(FEED_HISTORY));
                     }
-                    ui.add(egui::TextEdit::singleline(q).hint_text("Search").desired_width(160.0));
+                    bidi::text_edit(ui, q, font(14.0), false, "search-account-history", |t| t.hint_text("Search").desired_width(160.0));
                 });
             });
             ui.add_space(12.0);
@@ -2765,7 +2767,7 @@ impl App {
             for v in &videos {
                 if !v.section.is_empty() && last != Some(&v.section) {
                     ui.add_space(if last.is_some() { 14.0 } else { 0.0 });
-                    ui.label(egui::RichText::new(&v.section).font(bold(20.0)).color(p.text));
+                    bidi::label(ui, egui::RichText::new(&v.section).font(bold(20.0)).color(p.text));
                     ui.add_space(10.0);
                     last = Some(&v.section);
                 }
@@ -2841,7 +2843,7 @@ impl App {
                     }
                 });
             });
-            ui.label(egui::RichText::new(format!("Saved to {}", dir.display())).color(p.dim));
+            bidi::label(ui, egui::RichText::new(format!("Saved to {}", dir.display())).color(p.dim));
             ui.add_space(14.0);
             let files = folder_media(&dir);
             if self.downloads.is_empty() && files.is_empty() {
@@ -2866,7 +2868,10 @@ impl App {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(if d.format == Format::Mp3 { "MP3" } else { "MP4" }).font(bold(12.0)).color(p.accent));
-                                ui.add(egui::Label::new(egui::RichText::new(&d.title).font(bold(14.0)).color(p.text)).truncate());
+                                ui.scope(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    bidi::label(ui, egui::RichText::new(&d.title).font(bold(14.0)).color(p.text));
+                                });
                             });
                             if let Some(f) = &d.done {
                                 ui.horizontal(|ui| {
@@ -3211,12 +3216,12 @@ impl App {
                     heading(ui, "Downloads", "");
                     ui.horizontal(|ui| {
                         ui.label("Save downloads to");
-                        ui.add(egui::TextEdit::singleline(&mut s.download_dir).hint_text(tools::downloads_dir().display().to_string()).desired_width(380.0));
+                        bidi::text_edit(ui, &mut s.download_dir, font(14.0), false, "download-dir", |t| t.hint_text(tools::downloads_dir().display().to_string()).desired_width(380.0));
                     });
                     let shots_hint = s.screenshots().display().to_string();
                     ui.horizontal(|ui| {
                         ui.label("Save screenshots to");
-                        ui.add(egui::TextEdit::singleline(&mut s.screenshot_dir).hint_text(shots_hint).desired_width(380.0));
+                        bidi::text_edit(ui, &mut s.screenshot_dir, font(14.0), false, "screenshot-dir", |t| t.hint_text(shots_hint).desired_width(380.0));
                     });
                     ui.add_space(16.0);
                     heading(ui, "Helper programs", "The player and downloader use these. Keep yt-dlp up to date if videos stop playing:  winget upgrade yt-dlp.yt-dlp");
@@ -3298,9 +3303,9 @@ impl App {
 fn channel_choices(ui: &mut Ui, channels: &[crate::yt::Me], acts: &mut Vec<Act>) {
     let current = crate::auth::page_id();
     for c in channels {
-        let label = if c.handle.is_empty() { c.name.clone() } else { format!("{}  {}", c.name, c.handle) };
+        let label = if c.handle.is_empty() { c.name.clone() } else { format!("{}  {}", bidi::isolate(&c.name), bidi::isolate(&c.handle)) };
         let on = c.page_id == current;
-        if ui.radio(on, label).clicked() && !on {
+        if ui.radio(on, bidi::wt(ui, label)).clicked() && !on {
             acts.push(Act::SwitchChannel(c.page_id.clone()));
         }
     }
@@ -3345,22 +3350,24 @@ fn folder_media(dir: &std::path::Path) -> std::sync::Arc<Vec<MediaFile>> {
             return files.clone();
         }
     }
-    let mut files: Vec<(SystemTime, MediaFile)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let ext = path.extension()?.to_str()?.to_lowercase();
-            if !matches!(ext.as_str(), "mp3" | "m4a" | "opus" | "ogg" | "wav" | "flac" | "mp4" | "webm" | "mkv" | "mov") {
-                return None;
-            }
-            let md = e.metadata().ok()?;
-            let modified = md.modified().ok()?;
-            let when = chrono::DateTime::<chrono::Local>::from(modified).format("%b %-d, %Y").to_string();
-            Some((modified, MediaFile { path, ext, size: md.len(), when }))
-        })
-        .collect();
+    let media = |e: std::fs::DirEntry| {
+        let path = e.path();
+        let ext = path.extension()?.to_str()?.to_lowercase();
+        if !matches!(ext.as_str(), "mp3" | "m4a" | "opus" | "ogg" | "wav" | "flac" | "mp4" | "webm" | "mkv" | "mov") {
+            return None;
+        }
+        let md = e.metadata().ok()?;
+        let modified = md.modified().ok()?;
+        let when = chrono::DateTime::<chrono::Local>::from(modified).format("%b %-d, %Y").to_string();
+        Some((modified, MediaFile { path, ext, size: md.len(), when }))
+    };
+    let mut files: Vec<(SystemTime, MediaFile)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(media).collect();
+    // (up to 0.1.14 the app saved here, even when Windows' Downloads folder was somewhere else)
+    let old = std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads"));
+    if let Some(old) = old.filter(|o| o != dir && dir == tools::downloads_dir()) {
+        let ours = std::fs::read_dir(old).into_iter().flatten().flatten().filter(|e| Video::from_file(&e.path()).on_youtube());
+        files.extend(ours.filter_map(media));
+    }
     files.sort_by(|a, b| b.0.cmp(&a.0));
     let files: Arc<Vec<MediaFile>> = Arc::new(files.into_iter().take(300).map(|(_, f)| f).collect());
     *c = Some((Instant::now(), dir.to_path_buf(), files.clone()));
@@ -3556,8 +3563,8 @@ fn shortcut_row(ui: &mut Ui, p: theme::Pal, keys: &str, what: &str, col_w: f32) 
 
 /// The whole title in a tooltip, when it was cut short.
 fn full_title(ui: &Ui, r: Rect, g: &egui::Galley, title: &str, id: Id) {
-    if g.elided && ui.rect_contains_pointer(r) {
-        ui.interact(r, id.with("title"), Sense::hover()).on_hover_text(title);
+    if ui.rect_contains_pointer(r) && bidi::is_cut(g, title) {
+        ui.interact(r, id.with("title"), Sense::hover()).tip(title);
     }
 }
 
@@ -3588,10 +3595,10 @@ pub fn centered_note(ui: &mut Ui, p: theme::Pal, ic: &str, title: &str, body: &s
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(ic).font(icon_font(40.0)).color(p.dim));
         ui.add_space(10.0);
-        ui.label(egui::RichText::new(title).font(bold(20.0)).color(p.text));
+        bidi::label(ui, egui::RichText::new(title).font(bold(20.0)).color(p.text));
         ui.add_space(4.0);
         ui.set_max_width(520.0);
-        ui.label(egui::RichText::new(body).color(p.dim));
+        bidi::label(ui, egui::RichText::new(body).color(p.dim));
     });
 }
 
@@ -3603,7 +3610,7 @@ pub fn icon_button(ui: &mut Ui, r: Rect, ic: &str, size: f32, p: theme::Pal, tip
         ui.painter().circle_filled(r.center(), r.width().min(r.height()) / 2.0 * press, p.hover.gamma_multiply(h));
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, ic, icon_font(size), p.text);
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    if tip.is_empty() { resp } else { resp.tip(tip) }
 }
 
 /// YouTube's Subscribe button. Once subscribed, "Subscribed" opens a menu with Unsubscribe (so

@@ -232,13 +232,65 @@ struct Grad {
     step: [f32; 4],
 }
 
+/// Text: an upright rectangle showing its part of the texture at exactly one texel per pixel.
+/// Copied straight across, texel by texel. Filling it as two triangles instead could pick the
+/// texel next door where a letter lands between two pixels, which lost or doubled thin strokes.
+/// Returns false if `q` is something else.
+fn draw_glyph(t: &mut Band, tex: &Texture, verts: &[V], q: &[u32], clip: [usize; 4]) -> bool {
+    let i = q[0];
+    if q != [i, i + 1, i + 2, i + 2, i + 1, i + 3] {
+        return false;
+    }
+    let Some([a, b, c, d]) = verts.get(i as usize..i as usize + 4) else { return false };
+    if a.c != b.c || a.c != c.c || a.c != d.c {
+        return false;
+    }
+    if a.y != b.y || c.y != d.y || a.x != c.x || b.x != d.x || a.v != b.v || c.v != d.v || a.u != c.u || b.u != d.u {
+        return false;
+    }
+    let (tw, th) = ((d.u - a.u) * tex.w as f32, (d.v - a.v) * tex.h as f32);
+    if tw < 0.5 || th < 0.5 || (d.x - a.x - tw).abs() > 0.05 || (d.y - a.y - th).abs() > 0.05 {
+        return false;
+    }
+    // halves always go the same way, whatever the rounding error
+    let snap = |v: f32| (v + 0.502).floor() as i64;
+    let (x0, y0) = (snap(a.x), snap(a.y));
+    let (u0, v0) = (snap(a.u * tex.w as f32), snap(a.v * tex.h as f32));
+    let (w, h) = (tw.round() as i64, th.round() as i64);
+    let color = a.c.map(|c| c as u8);
+    let (cx0, cx1) = (x0.max(clip[0] as i64).max(x0 - u0), (x0 + w).min(clip[2] as i64).min(x0 - u0 + tex.w as i64));
+    for y in y0.max(clip[1] as i64)..(y0 + h).min(clip[3] as i64) {
+        let v = v0 + y - y0;
+        if v < 0 || v >= tex.h as i64 || cx0 >= cx1 {
+            continue;
+        }
+        let row = (y as usize - t.y0) * t.w;
+        let from = v as usize * tex.w + (u0 + cx0 - x0) as usize;
+        let to = &mut t.buf[row + cx0 as usize..row + cx1 as usize];
+        for (d, s) in to.iter_mut().zip(&tex.px[from..]) {
+            if *s != [0; 4] {
+                *d = blend(*d, modulate(*s, color));
+            }
+        }
+    }
+    true
+}
+
 fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [usize; 4]) {
-    for tri in indices.chunks_exact(3) {
+    let mut skip = false;
+    for (k, tri) in indices.chunks_exact(3).enumerate() {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
         let (Some(&a), Some(&b), Some(&c)) = (verts.get(tri[0] as usize), verts.get(tri[1] as usize), verts.get(tri[2] as usize)) else {
             continue;
         };
         // quick reject before any math: most triangles of a mesh lie outside a band
         if a.y.max(b.y).max(c.y) < clip[1] as f32 || a.y.min(b.y).min(c.y) >= clip[3] as f32 {
+            continue;
+        }
+        if indices.get(k * 3..k * 3 + 6).is_some_and(|q| draw_glyph(t, tex, verts, q, clip)) {
+            skip = true;
             continue;
         }
         let solid = a.c == b.c && b.c == c.c && a.u == b.u && b.u == c.u && a.v == b.v && b.v == c.v;
@@ -261,15 +313,15 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
 
         // Edge functions e(p) = A*x + B*y + C, positive inside.
         // e0 is opposite a (edge b->c), e1 opposite b (c->a), e2 opposite c (a->b).
+        // (f64: the products are exact in that. In f32 they were off by up to 0.03 pixels far
+        // from the top left corner, and pixels fell through between two triangles.)
         let edge = |p: &V, q: &V| {
-            let ea = p.y - q.y;
-            let eb = q.x - p.x;
-            let ec = p.x * q.y - p.y * q.x;
-            (ea, eb, ec)
+            let (px, py, qx, qy) = (p.x as f64, p.y as f64, q.x as f64, q.y as f64);
+            (py - qy, qx - px, px * qy - py * qx)
         };
         let e = [edge(&b, &c), edge(&c, &a), edge(&a, &b)];
         let own = [owns_edge(&b, &c), owns_edge(&c, &a), owns_edge(&a, &b)];
-        let inv_area = 1.0 / area;
+        let inv_area = 1.0 / area as f64;
 
         let solid_px = if solid {
             let s = tex.sample(a.u, a.v);
@@ -289,24 +341,16 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
             let mut step = [0f32; 4];
             for k in 0..4 {
                 // d(color)/dx: each barycentric weight changes by e_i.0 / area per pixel
-                step[k] = (a.c[k] * e[0].0 + b.c[k] * e[1].0 + c.c[k] * e[2].0) * inv_area;
+                step[k] = ((a.c[k] as f64 * e[0].0 + b.c[k] as f64 * e[1].0 + c.c[k] as f64 * e[2].0) * inv_area) as f32;
             }
             Grad { texel, white: texel == [255; 4], step }
         });
 
-        // The same edges measured from near the triangle: far from the top left, e is too coarse
-        // to tell which texel a pixel shows. (Which pixels are inside still goes by e, so that
-        // triangles sharing an edge agree.)
-        let near = [a.x.floor(), a.y.floor()];
-        let moved = |p: &V| V { x: p.x - near[0], y: p.y - near[1], ..*p };
-        let (na, nb, nc) = (moved(&a), moved(&b), moved(&c));
-        let ne = [edge(&nb, &nc), edge(&nc, &na), edge(&na, &nb)];
-
         for y in miny..maxy {
-            let py = y as f32 + 0.5;
+            let py = y as f64 + 0.5;
             // Find the span [lo, hi) of x where all edge functions are >= 0.
-            let mut lo = minx as f32;
-            let mut hi = maxx as f32;
+            let mut lo = minx as f64;
+            let mut hi = maxx as f64;
             let mut empty = false;
             for (ea, eb, ec) in e {
                 let k = eb * py + ec; // e = ea*x + k
@@ -321,11 +365,11 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
             if empty || lo >= hi {
                 continue;
             }
-            let x0 = (lo.floor().max(minx as f32)) as usize;
+            let x0 = (lo.floor().max(minx as f64)) as usize;
             let x1 = (hi.ceil() as usize).min(maxx);
             let row = (y - t.y0) * t.w;
             let weights = |x: usize| {
-                let px = x as f32 + 0.5;
+                let px = x as f64 + 0.5;
                 (
                     e[0].0 * px + e[0].1 * py + e[0].2,
                     e[1].0 * px + e[1].1 * py + e[1].2,
@@ -355,7 +399,7 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
                 // a color gradient with one texel (the backdrop, the ambient glow, shadows):
                 // step the color along the span instead of re-solving it per pixel
                 let (w0, w1, w2) = weights(first);
-                let (l0, l1, l2) = (w0 * inv_area, w1 * inv_area, w2 * inv_area);
+                let (l0, l1, l2) = ((w0 * inv_area) as f32, (w1 * inv_area) as f32, (w2 * inv_area) as f32);
                 let span = &mut t.buf[row + first..=row + last];
                 if d.white {
                     // 8.16 fixed point, no branches: this loop covers most of the window
@@ -392,12 +436,11 @@ fn draw_mesh(t: &mut Band, tex: &Texture, verts: &[V], indices: &[u32], clip: [u
                 continue;
             }
             for x in first..=last {
-                let (nx, ny) = (x as f32 + 0.5 - near[0], py - near[1]);
-                let [w0, w1, w2] = ne.map(|(ea, eb, ec)| ea * nx + eb * ny + ec);
+                let (w0, w1, w2) = weights(x);
                 let src = match solid_px {
                     Some(s) => s,
                     None => {
-                        let (l0, l1, l2) = (w0 * inv_area, w1 * inv_area, w2 * inv_area);
+                        let (l0, l1, l2) = ((w0 * inv_area) as f32, (w1 * inv_area) as f32, (w2 * inv_area) as f32);
                         let u = a.u * l0 + b.u * l1 + c.u * l2;
                         let v = a.v * l0 + b.v * l1 + c.v * l2;
                         let col = [
@@ -508,5 +551,35 @@ mod tests {
             let s: String = (0..20).map(|y| (0..20).map(|x| if buf[y*20+x] & 0xff > 200 { '#' } else if buf[y*20+x] != 0 { '+' } else { '.' }).collect::<String>() + "\n").collect();
             assert!(corner & 0xff < 120, "corner filled at {c:?}\n{s}");
         }
+    }
+
+    /// Every whole pixel of a rounded box is filled, wherever it is: its corners are made of thin
+    /// triangles, and rounding errors left holes between those.
+    #[test]
+    fn round_corners_have_no_holes() {
+        let mut tex = Textures::default();
+        tex.set(TextureId::Managed(0), &ImageDelta::full(egui::ColorImage::new([1, 1], vec![Color32::WHITE]), Default::default()));
+        let (w, h) = (1600, 1000);
+        let mut holes = vec![];
+        for k in 0..60 {
+            let r = Rect::from_min_size(pos2(24.0 + (k * 19) as f32, 13.0 + (k * 14) as f32), egui::vec2(60.0 + (k * 5) as f32, 48.0));
+            let radius = [4.0, 8.0, 12.0, 16.0, 20.0, 24.0][k % 6];
+            let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
+            let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: Rect::EVERYTHING, shape: Shape::rect_filled(r, radius, Color32::WHITE), transform_after_tessellation: Default::default() }]);
+            let mut buf = vec![0u32; w * h];
+            paint_region(&mut Target { buf: &mut buf, w, h }, &tex, &prims, 1.0, [0.0, 0.0]);
+            for y in r.top() as usize..r.bottom() as usize {
+                for x in r.left() as usize..(r.right() as usize).min(w) {
+                    // how far the pixel's middle is inside of the box
+                    let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                    let c = pos2(p.x.clamp(r.left() + radius, r.right() - radius), p.y.clamp(r.top() + radius, r.bottom() - radius));
+                    let straight = p.x == c.x || p.y == c.y;
+                    if radius - p.distance(c) > if straight { 0.49 } else { 0.8 } && buf[y * w + x] != 0xffffff {
+                        holes.push((k, x, y));
+                    }
+                }
+            }
+        }
+        assert!(holes.is_empty(), "{} holes, the first at {:?}", holes.len(), holes[0]);
     }
 }

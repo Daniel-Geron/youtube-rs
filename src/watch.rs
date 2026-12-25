@@ -3,7 +3,7 @@
 //! description / comments, related videos, the mini player and full screen.
 
 use crate::app::{Act, App, Page, UP_NEXT};
-use crate::bidi;
+use crate::bidi::{self, Tip};
 use crate::ext::{self, Category, SegAction};
 use crate::theme::{self, bold, font, icon, icon_font};
 use crate::tools::Format;
@@ -726,7 +726,7 @@ impl App {
             let seg = st.segments.iter().find(|(s, _)| s.action != "poi" && s.action != "full" && t >= s.start && t < s.end).map(|(s, _)| s.category.label());
             let mut tip = clock(t);
             if !chapter.is_empty() {
-                tip = format!("{tip}  •  {chapter}");
+                tip = format!("{tip}  •  {}", bidi::isolate(&chapter));
             }
             if let Some(s) = seg {
                 tip = format!("{tip}\nSponsorBlock: {s}");
@@ -758,7 +758,7 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(*size, Sense::hover());
                             egui::Image::new(tex).uv(*uv).corner_radius(6).paint_at(ui, r);
                         }
-                        ui.label(egui::RichText::new(tip).font(bold(13.0)));
+                        bidi::label(ui, egui::RichText::new(tip).font(bold(13.0)));
                     });
                 });
             // over full screen's see-through bars, mpv draws it along with them (a hole in
@@ -884,7 +884,7 @@ impl App {
         let mut status = short_status.clone();
         if let Some(c) = st.chapters.iter().rev().find(|c| c.time <= st.time + 0.5) {
             if !compact && !c.title.is_empty() {
-                status = format!("{status}  •  {}", c.title);
+                status = format!("{status}  •  {}", bidi::isolate(&c.title));
             }
         }
         if st.live && !st.from_start {
@@ -1062,11 +1062,11 @@ impl App {
                 let shown = sid.and_then(|id| files.iter().find(|(i, _)| *i == id)).map(|(_, f)| f.clone());
                 let shown_name = shown.as_ref().and_then(|f| subs.iter().find(|t| &t.2 == f)).map(|t| t.1.clone());
                 let label = match &shown_name {
-                    Some(n) => format!("{}   Subtitles/CC: {n}", icon::CC),
+                    Some(n) => format!("{}   Subtitles/CC: {}", icon::CC, bidi::isolate(n)),
                     None if sid.is_some() => format!("{}   Subtitles/CC: on", icon::CC),
                     None => format!("{}   Subtitles/CC: off", icon::CC),
                 };
-                ui.menu_button(label, |ui| {
+                ui.menu_button(bidi::wt(ui, label), |ui| {
                     ui.set_min_width(200.0);
                     if ui.selectable_label(sid.is_none(), "Off").clicked() {
                         new_sub = Some(None);
@@ -1077,7 +1077,7 @@ impl App {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for t in order {
                             let name = if t.1.is_empty() { &t.0 } else { &t.1 };
-                            if ui.selectable_label(shown.as_ref() == Some(&t.2), name).clicked() {
+                            if ui.selectable_label(shown.as_ref() == Some(&t.2), bidi::wt(ui, name)).clicked() {
                                 new_sub = Some(Some((t.0.clone(), name.clone(), t.2.clone())));
                             }
                         }
@@ -1243,17 +1243,14 @@ impl App {
         ui.add_space(10.0);
         let title = self.title_of(&video).into_owned();
         let title = if title.is_empty() { "Loading…".to_string() } else { title };
-        // selectable (drag over it, then Ctrl+C) and right-click to copy; right-to-left titles
-        // are drawn reordered, so those copy through the menu only
+        // selectable (drag over it, then Ctrl+C) and right-click to copy
         let tresp = if bidi::has_rtl(&title) {
-            let g = bidi::galley(ui.painter(), &title, bold(20.0), p.text, ui.available_width(), 3);
-            let (tr, tresp) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y), Sense::click());
-            ui.painter().galley(pos2(bidi::draw_x(&g, tr.left(), tr.right()), tr.top()), g, p.text);
-            tresp
+            let fmt = egui::TextFormat::simple(bold(20.0), p.text);
+            bidi::Reading { width: ui.available_width(), full: true, rows: 3, ..bidi::Reading::new(&title, fmt) }.show(ui).0
         } else {
             ui.add(egui::Label::new(egui::RichText::new(&title).font(bold(20.0)).color(p.text)).selectable(true).wrap())
         };
-        let tresp = if title != video.title && !video.title.is_empty() { tresp.on_hover_text(format!("Original title:\n{}", video.title)) } else { tresp };
+        let tresp = if title != video.title && !video.title.is_empty() { tresp.tip(format!("Original title:\n{}", video.title)) } else { tresp };
         tresp.context_menu(|ui| {
             if ui.button(format!("{}   Copy title", icon::COPY)).clicked() {
                 acts.push(Act::Copy(title.clone()));
@@ -1270,7 +1267,7 @@ impl App {
         }
         if let Some(f) = video.file.as_ref().filter(|_| !video.on_youtube()) {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(f.to_string_lossy()).color(p.dim));
+            bidi::label(ui, egui::RichText::new(f.to_string_lossy()).color(p.dim));
             if ui.link("Show in folder").clicked() {
                 crate::tools::show_in_folder(f);
             }
@@ -1474,7 +1471,7 @@ impl App {
                             if ui.link(clock(c.time)).clicked() {
                                 acts.push(Act::Seek(c.time));
                             }
-                            ui.label(&c.title);
+                            bidi::label(ui, &c.title);
                         });
                     }
                 }
@@ -1538,73 +1535,64 @@ impl App {
         }
     }
 
-    /// Description / comment text with clickable timestamps and links. RTL paragraphs
-    /// without links are laid out right-to-left.
+    /// Description / comment text with clickable timestamps, links and hashtags.
     pub fn rich_text(&mut self, ui: &mut Ui, text: &str, acts: &mut Vec<Act>, max_lines: usize) {
+        use egui::text::{CCursor, LayoutJob, TextFormat};
         let p = self.pal;
         let width = ui.available_width();
-        let mut shown = 0;
-        let lines: Vec<&str> = text.lines().collect();
-        for line in &lines {
-            if shown >= max_lines {
-                break;
+        let mut follow = |resp: egui::Response, link: &Link| {
+            let resp = match link {
+                Link::Url(u) => resp.on_hover_text(u.as_str()),
+                _ => resp,
+            };
+            if resp.clicked() {
+                acts.push(match link {
+                    Link::Url(u) if crate::yt::parse_link(u).is_some() => Act::Search(u.clone()),
+                    Link::Url(u) => Act::Browser(u.clone()),
+                    Link::Seek(t) => Act::Seek(*t),
+                    Link::Tag(t) => Act::Search(t.clone()),
+                });
             }
-            shown += 1;
+        };
+        if bidi::has_rtl(text) {
+            // all of it at once: it's also selected and copied in the order it's read in
+            let (mut shown, mut colors, mut links) = (String::new(), vec![], vec![]);
+            for (i, line) in text.lines().take(max_lines).enumerate() {
+                if i > 0 {
+                    shown.push('\n');
+                }
+                let (line, found) = links_in(line);
+                for (r, link) in found {
+                    colors.push((shown.len() + r.start..shown.len() + r.end, p.link));
+                    links.push(link);
+                }
+                shown.push_str(&line);
+            }
+            let rows = if max_lines == usize::MAX { usize::MAX } else { 2 };
+            let fmt = TextFormat::simple(font(14.0), p.text);
+            let gap = ui.spacing().item_spacing.y;
+            let (resp, hit) = bidi::Reading { links: &colors, width, full: true, rows, gap, empty: Some(6.0), ..bidi::Reading::new(&shown, fmt) }.show(ui);
+            if let Some(k) = hit {
+                follow(resp, &links[k]);
+            }
+            return;
+        }
+        for line in text.lines().take(max_lines) {
             if line.trim().is_empty() {
                 ui.add_space(6.0);
                 continue;
             }
-            let has_link = line.split_whitespace().any(|w| is_url(w) || crate::yt::parse_clock(w.trim_matches(|c: char| !c.is_ascii_digit() && c != ':')).is_some() && w.contains(':'));
-            if !has_link {
-                let g = bidi::galley(ui.painter(), line, font(14.0), p.text, width, if max_lines == usize::MAX { 50 } else { 2 });
-                let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::click_and_drag());
-                // drawn through egui's label selection, so the text can be selected and copied
-                egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, pos2(bidi::draw_x(&g, r.left(), r.right()), r.top()), g, p.text, egui::Stroke::NONE);
-                continue;
-            }
-            // One wrapped text block per line, with the links as clickable character ranges
-            // (separate widgets per word drew links on top of the line before them).
-            enum Link {
-                Url(String),
-                Seek(f64),
-                Tag(String),
-            }
-            use egui::text::{CCursor, LayoutJob, TextFormat};
+            // One wrapped text block per line, with the links as clickable ranges (separate
+            // widgets per word drew links on top of the line before them).
+            let (line, links) = links_in(line);
             let mut job = LayoutJob::default();
-            let mut links: Vec<(std::ops::Range<usize>, Link)> = vec![];
-            let mut chars = 0usize;
-            let mut push = |job: &mut LayoutJob, s: &str, link: Option<Link>| {
-                let n = s.chars().count();
-                let color = if link.is_some() { p.link } else { p.text };
-                job.append(s, 0.0, TextFormat { font_id: font(14.0), color, ..Default::default() });
-                if let Some(l) = link {
-                    links.push((chars..chars + n, l));
-                }
-                chars += n;
-            };
-            for (i, word) in line.split(' ').enumerate() {
-                if i > 0 {
-                    push(&mut job, " ", None);
-                }
-                let core = word.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
-                if is_url(word) {
-                    let bare = word.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
-                    let mut shown_url: String = bare.chars().take(48).collect();
-                    if bare.chars().count() > 48 {
-                        shown_url.push('…');
-                    }
-                    push(&mut job, &shown_url, Some(Link::Url(word.to_string())));
-                } else if let Some(t) = core.contains(':').then(|| crate::yt::parse_clock(core)).flatten() {
-                    let (pre, post) = word.split_once(core).unwrap_or(("", ""));
-                    push(&mut job, pre, None);
-                    push(&mut job, core, Some(Link::Seek(t)));
-                    push(&mut job, post, None);
-                } else if word.starts_with('#') && word.len() > 1 {
-                    push(&mut job, word, Some(Link::Tag(word.to_string())));
-                } else {
-                    push(&mut job, word, None);
-                }
+            let mut at = 0;
+            for (r, _) in &links {
+                job.append(&line[at..r.start], 0.0, TextFormat::simple(font(14.0), p.text));
+                job.append(&line[r.clone()], 0.0, TextFormat::simple(font(14.0), p.link));
+                at = r.end;
             }
+            job.append(&line[at..], 0.0, TextFormat::simple(font(14.0), p.text));
             job.wrap.max_width = width;
             job.wrap.max_rows = if max_lines == usize::MAX { 50 } else { 2 };
             let g = ui.painter().layout_job(job);
@@ -1616,24 +1604,15 @@ impl App {
                 [c.saturating_sub(1), c].into_iter().find_map(|i| {
                     let (a, b) = (g.pos_from_cursor(CCursor::new(i)), g.pos_from_cursor(CCursor::new(i + 1)));
                     let inside = a.min.y == b.min.y && rel.x >= a.min.x && rel.x <= b.min.x && rel.y >= a.min.y && rel.y <= a.max.y;
-                    inside.then(|| links.iter().position(|(range, _)| range.contains(&i))).flatten()
+                    let byte = line.char_indices().nth(i).map_or(line.len(), |c| c.0);
+                    inside.then(|| links.iter().position(|(range, _)| range.contains(&byte))).flatten()
                 })
             });
+            // (drawn through egui's label selection, so the text can be selected and copied)
             egui::text_selection::LabelSelectionState::label_text_selection(ui, &resp, r.min, g, p.text, egui::Stroke::NONE);
             if let Some(k) = hit {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                let resp = match &links[k].1 {
-                    Link::Url(u) => resp.on_hover_text(u.as_str()),
-                    _ => resp,
-                };
-                if resp.clicked() {
-                    acts.push(match &links[k].1 {
-                        Link::Url(u) if crate::yt::parse_link(u).is_some() => Act::Search(u.clone()),
-                        Link::Url(u) => Act::Browser(u.clone()),
-                        Link::Seek(t) => Act::Seek(*t),
-                        Link::Tag(t) => Act::Search(t.clone()),
-                    });
-                }
+                follow(resp, &links[k].1);
             }
         }
     }
@@ -1742,9 +1721,9 @@ impl App {
                 ui.horizontal(|ui| {
                     let author = egui::RichText::new(&c.author).font(bold(13.0));
                     if c.creator {
-                        egui::Frame::new().fill(p.surface).corner_radius(10).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| ui.label(author.color(p.text)));
+                        egui::Frame::new().fill(p.surface).corner_radius(10).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| bidi::label(ui, author.color(p.text)));
                     } else {
-                        ui.label(author.color(p.text));
+                        bidi::label(ui, author.color(p.text));
                     }
                     ui.label(egui::RichText::new(&c.published).font(font(12.5)).color(p.dim));
                 });
@@ -1791,7 +1770,7 @@ impl App {
         if let Some(pl) = &w.playlist {
             egui::Frame::new().stroke(Stroke::new(1.0, p.line)).corner_radius(12).inner_margin(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(&pl.title).font(bold(16.0)).color(p.text));
+                bidi::label(ui, egui::RichText::new(&pl.title).font(bold(16.0)).color(p.text));
                 let idx = pl.videos.iter().position(|v| v.id == cur).map(|i| i + 1).unwrap_or(0);
                 let (mut shuffle, mut looped) = (self.shuffle, self.loop_list);
                 ui.horizontal(|ui| {
@@ -1896,10 +1875,11 @@ impl App {
                         }
                     }
                     ui.painter().text(th.right_bottom() - vec2(6.0, 6.0), Align2::RIGHT_BOTTOM, format!("{} {}", icon::LIST, pl.count), font(11.5), Color32::WHITE);
-                    let g = bidi::galley(ui.painter(), &v.title, bold(14.0), p.text, r.width() - thumb_w - 12.0, 2);
+                    let (tx, tw) = (th.right() + 10.0, r.width() - thumb_w - 12.0);
+                    let g = bidi::galley(ui.painter(), &v.title, bold(14.0), p.text, tw, 2);
                     let gh = g.size().y;
-                    ui.painter().galley(pos2(th.right() + 10.0, r.top()), g, p.text);
-                    ui.painter().text(pos2(th.right() + 10.0, r.top() + gh + 4.0), Align2::LEFT_TOP, &v.channel, font(12.5), p.dim);
+                    ui.painter().galley(pos2(bidi::draw_x(&g, tx, tx + tw), r.top()), g, p.text);
+                    bidi::text(ui.painter(), pos2(tx, r.top() + gh + 4.0), Align2::LEFT_TOP, &v.channel, font(12.5), p.dim);
                     if resp.clicked() {
                         acts.push(Act::Playlist(pl.id.clone()));
                     }
@@ -1963,7 +1943,8 @@ impl App {
                             };
                             let pw = if privacy.is_empty() { 0.0 } else { 60.0 };
                             let g = bidi::galley(ui.painter(), &o.title, font(14.0), p.text, w - 40.0 - pw, 1);
-                            ui.painter().galley(pos2(r.left() + 34.0, r.center().y - g.size().y / 2.0), g, p.text);
+                            let x = r.left() + 34.0;
+                            ui.painter().galley(pos2(bidi::draw_x(&g, x, x + g.size().x), r.center().y - g.size().y / 2.0), g, p.text);
                             if !privacy.is_empty() {
                                 ui.painter().text(pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, privacy, font(11.5), p.dim);
                             }
@@ -1974,7 +1955,7 @@ impl App {
                     });
                     ui.separator();
                     ui.label(egui::RichText::new("New playlist").font(bold(13.5)).color(p.text));
-                    let te = ui.add(egui::TextEdit::singleline(&mut form.0).hint_text("Title").char_limit(150).desired_width(f32::INFINITY));
+                    let te = bidi::text_edit(ui, &mut form.0, font(14.0), false, "new-playlist", |t| t.hint_text("Title").char_limit(150).desired_width(f32::INFINITY));
                     ui.horizontal(|ui| {
                         for (k, label) in [("PRIVATE", "Private"), ("UNLISTED", "Unlisted"), ("PUBLIC", "Public")] {
                             if ui.selectable_label(form.1 == k, label).clicked() {
@@ -2011,9 +1992,10 @@ impl App {
                     }
                     if tr.tracks.len() > 1 {
                         let name = |t: &(String, String, String, bool)| if t.1.is_empty() { t.0.clone() } else { t.1.clone() };
-                        egui::ComboBox::from_id_salt("transcript-lang").selected_text(tr.tracks.get(tr.track).map(name).unwrap_or_default()).show_ui(ui, |ui| {
+                        let now = bidi::wt(ui, tr.tracks.get(tr.track).map(name).unwrap_or_default());
+                        egui::ComboBox::from_id_salt("transcript-lang").selected_text(now).show_ui(ui, |ui| {
                             for (i, t) in tr.tracks.iter().enumerate() {
-                                if ui.selectable_label(i == tr.track, name(t)).clicked() && i != tr.track {
+                                if ui.selectable_label(i == tr.track, bidi::wt(ui, name(t))).clicked() && i != tr.track {
                                     switch = Some(i);
                                 }
                             }
@@ -2021,7 +2003,7 @@ impl App {
                     }
                 });
             });
-            ui.add(egui::TextEdit::singleline(&mut tr.search).hint_text("Search in the transcript").desired_width(f32::INFINITY));
+            bidi::text_edit(ui, &mut tr.search, font(14.0), false, "search-transcript", |t| t.hint_text("Search in the transcript").desired_width(f32::INFINITY));
             ui.add_space(6.0);
             match &tr.lines {
                 None => skeleton_rows(ui, p, 60.0, 4),
@@ -2056,7 +2038,7 @@ impl App {
                             let tb = Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(time.size().x + 10.0, time.size().y + 2.0));
                             ui.painter().rect_filled(tb, 4.0, p.surface2);
                             ui.painter().galley(tb.min + vec2(5.0, 1.0), time, p.dim);
-                            ui.painter().galley(pos2(r.left() + tw + 4.0, r.top() + 5.0), g, p.text);
+                            ui.painter().galley(pos2(bidi::draw_x(&g, r.left() + tw + 4.0, r.right() - 8.0), r.top() + 5.0), g, p.text);
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 acts.push(Act::Seek(*at));
                             }
@@ -2303,7 +2285,8 @@ impl App {
                     ui.painter().rect_filled(top, 0.0, Color32::from_black_alpha(235));
                 }
                 let g = bidi::galley(ui.painter(), &t, bold(18.0), Color32::WHITE, r.width() - 40.0, 1);
-                ui.painter().galley(pos2(r.left() + 20.0, top.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                let x = r.left() + 20.0;
+                ui.painter().galley(pos2(bidi::draw_x(&g, x, x + g.size().x), top.center().y - g.size().y / 2.0), g, Color32::WHITE);
                 if overlay {
                     self.overlay_rects.push(shade);
                 } else {
@@ -2500,6 +2483,47 @@ pub fn heat_picture(heat: &[f32], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Where a link in a description or a comment leads.
+#[derive(Debug, PartialEq)]
+enum Link {
+    Url(String),
+    Seek(f64),
+    Tag(String),
+}
+
+/// A line of a description or a comment as it's shown (addresses are shorter), and which bytes of
+/// that are links.
+fn links_in(line: &str) -> (String, Vec<(std::ops::Range<usize>, Link)>) {
+    let (mut out, mut links) = (String::new(), vec![]);
+    for (i, word) in line.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let core = word.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        let (before, shown, after, link) = if is_url(word) {
+            let bare = word.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+            let mut shown: String = bare.chars().take(48).collect();
+            if bare.chars().count() > 48 {
+                shown.push('…');
+            }
+            ("", shown, "", Link::Url(word.to_string()))
+        } else if let Some(t) = core.contains(':').then(|| crate::yt::parse_clock(core)).flatten() {
+            let (before, after) = word.split_once(core).unwrap_or(("", ""));
+            (before, core.to_string(), after, Link::Seek(t))
+        } else if word.starts_with('#') && word.len() > 1 {
+            ("", word.to_string(), "", Link::Tag(word.to_string()))
+        } else {
+            out.push_str(word);
+            continue;
+        };
+        out.push_str(before);
+        links.push((out.len()..out.len() + shown.len(), link));
+        out.push_str(&shown);
+        out.push_str(after);
+    }
+    (out, links)
+}
+
 fn is_url(w: &str) -> bool {
     w.starts_with("https://") || w.starts_with("http://")
 }
@@ -2520,6 +2544,13 @@ fn draw_status(ui: &Ui, long: &str, short: &str, x: f32, limit: f32, row_y: f32,
     let room = (limit - x).max(40.0);
     let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font(13.5), fg).size().x <= room;
     let text = if fits(long) { long } else { short };
+    if bidi::has_rtl(text) {
+        // (a chapter's name)
+        let g = bidi::galley(ui.painter(), text, font(13.5), fg, room, 1);
+        let r = Rect::from_min_size(pos2(x, row_y - g.size().y / 2.0), g.size());
+        ui.painter().galley(pos2(bidi::draw_x(&g, r.left(), r.right()), r.top()), g, fg);
+        return r;
+    }
     let mut job = egui::text::LayoutJob::default();
     // (a live stream's dot is red, as on YouTube)
     let (dot, rest) = text.strip_prefix('●').map_or(("", text), |r| ("●", r));
@@ -2579,7 +2610,7 @@ fn morph_button(ui: &mut Ui, r: Rect, salt: &str, icons: (&str, &str), on: bool,
             ui.painter().text(r.center(), Align2::CENTER_CENTER, ic, icon_font(size * (0.6 + 0.4 * a)), fg.gamma_multiply(a));
         }
     }
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    if tip.is_empty() { resp } else { resp.tip(tip) }
 }
 
 /// Fills `r` with black whose opacity runs top to bottom through `stops` (fraction, alpha).
@@ -2602,6 +2633,23 @@ fn gradient(painter: &egui::Painter, r: Rect, stops: &[(f32, u8)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_in_a_line() {
+        let shown = |s: &str| {
+            let (line, links) = links_in(s);
+            let parts: Vec<String> = links.iter().map(|(r, _)| line[r.clone()].to_string()).collect();
+            (line, parts, links.into_iter().map(|l| l.1).collect::<Vec<_>>())
+        };
+        let (line, parts, links) = shown("פרק (1:23) ואז https://www.example.com/a  #תגית וגם 7:00-8:00 סוף");
+        assert_eq!(line, "פרק (1:23) ואז example.com/a  #תגית וגם 7:00-8:00 סוף");
+        assert_eq!(parts, ["1:23", "example.com/a", "#תגית"]);
+        assert_eq!(links, [Link::Seek(83.0), Link::Url("https://www.example.com/a".into()), Link::Tag("#תגית".into())]);
+        let (line, parts, _) = shown(&format!("http://example.com/{}", "x".repeat(60)));
+        assert_eq!((line.chars().count(), parts.len()), (49, 1));
+        assert!(line.ends_with('…'));
+        assert_eq!(shown("nothing # here: 5, a:b").1, Vec::<String>::new());
+    }
 
     #[test]
     fn theater_fills_the_height() {
@@ -2678,5 +2726,5 @@ fn toggle_icon(ui: &mut Ui, on: bool, ic: &str, tip: &str, p: theme::Pal) -> boo
         ui.painter().circle_filled(r.center(), 16.0, p.hover.gamma_multiply(h));
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, ic, icon_font(15.0), if on { p.chip_on_text } else { p.text });
-    resp.on_hover_text(tip).clicked()
+    resp.tip(tip).clicked()
 }

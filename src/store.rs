@@ -224,8 +224,7 @@ impl Settings {
         if !self.screenshot_dir.is_empty() {
             return PathBuf::from(&self.screenshot_dir);
         }
-        let pics = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Pictures");
-        pics.join("YouTube Screenshots")
+        crate::tools::pictures_dir().join("YouTube Screenshots")
     }
 
     pub fn downloads(&self) -> PathBuf {
