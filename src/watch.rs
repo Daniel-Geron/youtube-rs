@@ -88,7 +88,19 @@ impl App {
         let local = self.now.as_ref().is_some_and(|n| !n.video.on_youtube());
         let hide_related = self.settings.hide_related || local;
         let side_w = if hide_related || r.width() < 1000.0 { 0.0 } else { (r.width() * 0.3).clamp(340.0, 420.0) };
-        let (video, lower) = if theater {
+        let (video, lower) = if self.settings.theater {
+            // as tall as the window allows, at 16:9; scrolling down first makes it smaller, to
+            // bring up what's below
+            let (tall, short) = theater_heights(r.size());
+            let room = tall - short;
+            let fold = self.theater_fold(ui, r, tall, room, side_w + pad);
+            let h = tall - fold;
+            let video = Rect::from_min_size(pos2(r.center().x - h * 8.0 / 9.0, r.top()), vec2(h * 16.0 / 9.0, h));
+            // (a few points left under the controls stay empty, not a sliver of the page)
+            let left = r.height() - tall - CONTROLS_H;
+            let gap = if room > 0.0 && (0.0..60.0).contains(&left) { left * (1.0 - fold / room) } else { 0.0 };
+            (video, Rect::from_min_max(pos2(r.left(), video.bottom() + CONTROLS_H + gap), r.max))
+        } else if theater {
             let h = (r.width() * 9.0 / 16.0).min(r.height() * 0.72).max(200.0);
             let video = Rect::from_min_size(r.min, vec2(r.width(), h));
             (video, Rect::from_min_max(pos2(r.left(), video.bottom() + CONTROLS_H), r.max))
@@ -154,7 +166,7 @@ impl App {
             let sw = if side_w > 0.0 { side_w } else { 0.0 };
             let info = Rect::from_min_max(lower.min + vec2(pad, 0.0), pos2(lower.right() - pad - if sw > 0.0 { sw + pad } else { 0.0 }, lower.bottom()));
             let y = egui::lerp(full_lower.top()..=small.bottom() + CONTROLS_H, dock) + 8.0;
-            let side = Rect::from_min_max(pos2(lower.right() - pad - sw, y), pos2(lower.right() - pad, lower.bottom()));
+            let side = Rect::from_min_max(pos2(lower.right() - pad - sw, y.min(lower.bottom())), pos2(lower.right() - pad, lower.bottom()));
             (info, (sw > 0.0).then_some(side))
         } else {
             let info = Rect::from_min_max(pos2(full.left(), lower.top()), pos2(full.right(), lower.bottom()));
@@ -263,6 +275,46 @@ impl App {
             let strip = Rect::from_min_size(side.min - vec2(6.0, 0.0), vec2(side.width() + 12.0, 28.0));
             crate::look::fade_top(ui.painter(), strip, p.bg, self.backdrop.as_ref(), amb.as_ref(), (out.state.offset().y / 28.0).min(1.0));
         }
+    }
+
+    /// Theater mode: how much shorter than its tallest the player is, of `room` at most. Takes
+    /// the scrolling for it: down before the page below scrolls, up once that's at its top.
+    fn theater_fold(&self, ui: &Ui, r: Rect, tall: f32, room: f32, side_w: f32) -> f32 {
+        let key = Id::new("theater-fold");
+        let video = self.now.as_ref().map(|n| n.video.id.clone()).unwrap_or_default();
+        // (each video starts tall)
+        let old = ui.data(|d| d.get_temp::<(String, f32)>(key)).filter(|(id, _)| *id == video).map_or(0.0, |(_, f)| f).clamp(0.0, room);
+        let mut fold = old;
+        let offset = |k: &str| ui.data(|d| d.get_temp::<(f32, f32)>(Id::new(k))).map_or(0.0, |(at, _)| at);
+        let info_at_top = offset("info-offset") <= 0.5;
+        let ctx = ui.ctx();
+        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| r.contains(*p) && ctx.layer_id_at(*p).is_none_or(|l| l.order == egui::Order::Background));
+        if let Some(pos) = hover {
+            let h = tall - old;
+            let over_video = pos.y < r.top() + h && (pos.x - r.center().x).abs() < h * 8.0 / 9.0;
+            let over_side = pos.y > r.top() + h + CONTROLS_H && pos.x > r.right() - side_w;
+            let at_top = info_at_top && (!over_side || offset("related-offset") <= 0.5);
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            // (the wheel may be set to change the volume over the video)
+            if !(over_video && self.settings.wheel_volume) {
+                let (f, rest) = fold_scroll(old, room, dy, at_top);
+                fold = f;
+                ui.input_mut(|i| i.smooth_scroll_delta.y = rest);
+            }
+        }
+        if !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(ctx) && !self.show_keys {
+            let none = egui::Modifiers::NONE;
+            if fold < room && ui.input_mut(|i| i.consume_key(none, egui::Key::PageDown)) || ui.input(|i| i.key_pressed(egui::Key::End)) {
+                fold = room;
+            } else if fold > 0.0 && info_at_top && ui.input_mut(|i| i.consume_key(none, egui::Key::PageUp)) {
+                fold = 0.0;
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(key, (video, fold)));
+        if fold != old {
+            ctx.request_repaint();
+        }
+        fold
     }
 
     /// The video rect: mpv draws here. Clicks and the wheel come to us (the video window
@@ -1774,6 +1826,24 @@ impl Corners {
     }
 }
 
+/// The theater player's height in a page of this size: at its tallest (all of it but the
+/// controls), and scrolled down.
+fn theater_heights(page: egui::Vec2) -> (f32, f32) {
+    let wide = page.x * 9.0 / 16.0;
+    let tall = wide.min(page.y - CONTROLS_H).max(200.0);
+    (tall, wide.min(page.y * 0.72).clamp(200.0, tall))
+}
+
+/// Scrolls the theater player's height by `dy` (up is positive): the new fold, and what's left
+/// of `dy` for the page below.
+fn fold_scroll(fold: f32, room: f32, dy: f32, at_top: bool) -> (f32, f32) {
+    if dy > 0.0 && !at_top {
+        return (fold, dy);
+    }
+    let new = (fold - dy).clamp(0.0, room);
+    (new, dy + (new - fold))
+}
+
 fn is_url(w: &str) -> bool {
     w.starts_with("https://") || w.starts_with("http://")
 }
@@ -1872,6 +1942,28 @@ fn gradient(painter: &egui::Painter, r: Rect, stops: &[(f32, u8)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theater_fills_the_height() {
+        // short window: all but the controls; scrolled, room for the page
+        assert_eq!(theater_heights(vec2(1920.0, 900.0)), (900.0 - CONTROLS_H, 648.0));
+        // tall window: the width is the limit
+        assert_eq!(theater_heights(vec2(1600.0, 2000.0)), (900.0, 900.0));
+        let (tall, short) = theater_heights(vec2(760.0, 250.0));
+        assert!(short <= tall);
+    }
+
+    #[test]
+    fn the_theater_player_scrolls_before_the_page() {
+        assert_eq!(fold_scroll(0.0, 100.0, -30.0, true), (30.0, 0.0));
+        // the rest goes to the page
+        assert_eq!(fold_scroll(90.0, 100.0, -30.0, true), (100.0, -20.0));
+        assert_eq!(fold_scroll(100.0, 100.0, -30.0, false), (100.0, -30.0));
+        // back up: the page first
+        assert_eq!(fold_scroll(100.0, 100.0, 30.0, false), (100.0, 30.0));
+        assert_eq!(fold_scroll(100.0, 100.0, 30.0, true), (70.0, 0.0));
+        assert_eq!(fold_scroll(10.0, 100.0, 30.0, true), (0.0, 20.0));
+    }
 
     #[test]
     fn long_comments_are_cut() {
