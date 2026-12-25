@@ -1705,6 +1705,9 @@ pub fn playlist(id: &str) -> Result<Playlist, String> {
     let mut page = Page::default();
     collect(v.get("contents").unwrap_or(&v), &mut page);
     dedupe(&mut page);
+    if find(&v, "playlistVideoListRenderer").is_some() {
+        page.cont = list_cont(&v);
+    }
     let title = v.pointer("/metadata/playlistMetadataRenderer/title").and_then(Value::as_str).unwrap_or("Playlist").to_string();
     let (mut channel, stats) = v.get("header").map(playlist_header).unwrap_or_default();
     // (a header that doesn't say whose it is: when every video is from one channel, that's it)
@@ -1718,6 +1721,15 @@ pub fn playlist(id: &str) -> Result<Playlist, String> {
     }
     let description = v.pointer("/metadata/playlistMetadataRenderer/description").and_then(Value::as_str).unwrap_or("").trim().to_string();
     Ok(Playlist { title, channel, description, stats, page })
+}
+
+/// A playlist's next 100 videos. (Your own playlists have a second continuation below the
+/// list, for the section YouTube adds under it, which pages nothing of the playlist.)
+fn list_cont(v: &Value) -> Option<String> {
+    let items = find(v, "playlistVideoListRenderer")?.get("contents")?.as_array()?;
+    let last = items.last()?;
+    let c = find(last, "continuationItemRenderer").or_else(|| find(last, "continuationItemViewModel"))?;
+    find(c, "continuationCommand").and_then(|c| c.get("token")).and_then(Value::as_str).map(str::to_string)
 }
 
 /// Channel ID for a `@handle`, `/c/name` or `/user/name` URL.
@@ -1765,6 +1777,24 @@ pub fn parse_link(input: &str) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_playlists_page_their_videos_not_the_section_below() {
+        let v = json!({"contents": {"sectionListRenderer": {"contents": [
+            {"itemSectionRenderer": {"contents": [{"playlistVideoListRenderer": {"contents": [
+                {"playlistVideoRenderer": {"videoId": "aaaaaaaaaaa"}},
+                {"continuationItemRenderer": {"continuationEndpoint": {"commandExecutorCommand": {"commands": [
+                    {"playlistVotingRefreshPopupCommand": {}},
+                    {"continuationCommand": {"request": "CONTINUATION_REQUEST_TYPE_BROWSE", "token": "list"}}
+                ]}}}}
+            ]}}]}},
+            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "section"}}}}
+        ]}}});
+        assert_eq!(list_cont(&v).as_deref(), Some("list"));
+        // the end of the list
+        let end = json!({"playlistVideoListRenderer": {"contents": [{"playlistVideoRenderer": {"videoId": "aaaaaaaaaaa"}}]}});
+        assert_eq!(list_cont(&end), None);
+    }
 
     #[test]
     fn search_params_match_youtube() {
