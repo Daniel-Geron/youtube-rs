@@ -47,10 +47,18 @@ pub struct State {
     pub chapters: Vec<Chapter>,
     pub has_subs: bool,
     pub subs_on: bool,
+    /// the caption files mpv has (track id, url), and the one shown
+    pub sub_files: Vec<(i64, String)>,
+    pub sid: Option<i64>,
+    /// the caption language you picked (video, language, name), kept when the video reloads
+    chosen_sub: Option<(String, String, String)>,
     pub error: Option<String>,
     /// how long the stream lookup took (for YT_TRACE's startup.log)
     lookup: Option<Duration>,
     pub last_log_error: String,
+    /// why our own stream lookup failed (yt-dlp's answer, which says why; mpv's run of it only
+    /// says that it failed)
+    resolve_error: String,
     pub size: (i64, i64),
     pub segments: Vec<(Segment, SegAction)>,
     pub skipped: Vec<usize>,
@@ -74,7 +82,7 @@ pub struct State {
     /// captions to add once the file is loaded (fast path)
     pub pending_subs: Vec<(String, String, String, bool)>,
     /// all of them (to add again when the watchdog reopens the file)
-    all_subs: Vec<(String, String, String, bool)>,
+    pub all_subs: Vec<(String, String, String, bool)>,
     pub want_subs: bool,
     /// chapters from the description, when the stream has none
     pub desc_chapters: Vec<Chapter>,
@@ -114,7 +122,7 @@ pub struct Player {
     seek_sum: std::cell::Cell<(f64, Option<Instant>)>,
     /// the pictures shown over the video (full screen's bars, its rounded corners): per overlay, what's shown
     /// (a hash of place + pixels) and how many times its file was written
-    overlays: [(Option<u64>, u32); 4],
+    overlays: [(Option<u64>, u32); 6],
     /// full screen on a screen of another shape: the screen's aspect ratio the video is
     /// padded out to, with its blurred colors in the bars (see `fill`)
     filled: Option<f64>,
@@ -210,7 +218,7 @@ impl Player {
             trimmed: (0, None),
             bezel_gen: Default::default(),
             seek_sum: std::cell::Cell::new((0.0, None)),
-            overlays: [(None, 0); 4],
+            overlays: [(None, 0); 6],
             stretched: false,
             cut: false,
             filled: None,
@@ -357,7 +365,7 @@ impl Player {
             reader(events, state, tx, wake);
         });
         self.started = true;
-        self.overlays = [(None, 0); 4];
+        self.overlays = [(None, 0); 6];
         self.stretched = false;
         Ok(())
     }
@@ -453,7 +461,10 @@ impl Player {
         let seq = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let keep = (st.speed, st.volume, st.muted, st.subs_on, st.loops, st.load_seq + 1, st.startup);
+            // (the same video again, as after a quality change: its caption language stays)
+            let chosen_sub = st.chosen_sub.take().filter(|(v, _, _)| v == id);
             *st = State {
+                chosen_sub,
                 video_id: id.to_string(),
                 loading: true,
                 segments,
@@ -489,6 +500,24 @@ impl Player {
             self.command(json!(["cycle", "sub"]));
         } else {
             self.set("sid", json!("no"));
+        }
+    }
+
+    /// Shows one of the video's caption tracks (language, name, url), loading it first if
+    /// mpv doesn't have it yet, or none.
+    pub fn show_sub(&self, track: Option<(String, String, String)>) {
+        let Some((lang, name, url)) = track else {
+            self.set("sid", json!("no"));
+            return;
+        };
+        let have = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.chosen_sub = Some((st.video_id.clone(), lang.clone(), name.clone()));
+            st.sub_files.iter().find(|(_, f)| *f == url).map(|(id, _)| *id)
+        };
+        match have {
+            Some(id) => self.set("sid", json!(id)),
+            None => self.command(json!(["sub-add", url, "select", name, lang])),
         }
     }
 
@@ -770,7 +799,14 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
                 send(json!(["set_property", "volume-gain", c.gain_db]));
                 send(json!(["loadfile", c.main, "replace"]));
             }
-            Err(_) => {
+            // YouTube's own "no", which mpv's run of yt-dlp would only repeat (slowly)
+            Err(e) if youtube_refused(&e) => {
+                send(json!(["stop"]));
+                st.error = Some(youtube_reason(&e));
+                st.loading = false;
+            }
+            Err(e) => {
+                st.resolve_error = e;
                 if crate::streams::is_live(&id) {
                     send(json!(["set_property", "start", "none"]));
                 }
@@ -785,6 +821,18 @@ fn open_streams(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u
         drop(st);
         wake();
     });
+}
+
+/// Whether yt-dlp's error is YouTube refusing the video (private, removed, not available…)
+/// rather than a network failure that another try could get past.
+fn youtube_refused(e: &str) -> bool {
+    let network = ["Unable to download", "HTTP Error", "urlopen", "timed out", "getaddrinfo", "Connection"].iter().any(|n| e.contains(n));
+    !network && ["not available", "unavailable", "Private video", "removed", "terminated", "members", "will begin", "Premieres"].iter().any(|w| e.contains(w))
+}
+
+/// yt-dlp's "[youtube] id: This video is private." as YouTube says it.
+fn youtube_reason(e: &str) -> String {
+    e.strip_prefix("[youtube] ").map_or(e, |r| r.split_once(": ").map_or(r, |(_, why)| why)).trim().to_string()
 }
 
 fn load_ytdl(st: &State, cmd: &Sender<Value>) {
@@ -936,8 +984,18 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                     }
                     "track-list" => {
                         st.has_subs = data.as_array().map(|a| a.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("sub"))).unwrap_or(false);
+                        st.sub_files = data
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.get("type").and_then(Value::as_str) == Some("sub"))
+                            .filter_map(|t| Some((t.get("id")?.as_i64()?, t.get("external-filename").and_then(Value::as_str).unwrap_or("").to_string())))
+                            .collect();
                     }
-                    "sid" => st.subs_on = data.as_i64().is_some(),
+                    "sid" => {
+                        st.subs_on = data.as_i64().is_some();
+                        st.sid = data.as_i64();
+                    }
                     "video-params" => {
                         let g = |k: &str| data.get(k).and_then(Value::as_i64).unwrap_or(0);
                         st.size = (g("w"), g("h"));
@@ -970,9 +1028,11 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                 // captions of the direct streams: added once playing (adding tracks while the
                 // audio output starts up stalls mpv)
                 let subs = std::mem::take(&mut st.pending_subs);
-                let pick = pick_sub(&subs);
+                // (the language you picked for this video, else the usual one)
+                let chosen = st.chosen_sub.as_ref().filter(|(id, _, _)| *id == st.video_id).and_then(|(_, l, n)| subs.iter().position(|s| &s.0 == l && &s.1 == n));
+                let pick = chosen.or_else(|| pick_sub(&subs));
                 for (i, (lang, name, url, _)) in subs.iter().enumerate() {
-                    if !wanted_lang(lang) {
+                    if !wanted_lang(lang) && Some(i) != chosen {
                         continue;
                     }
                     let flag = if st.want_subs && Some(i) == pick { "select" } else { "auto" };
@@ -993,6 +1053,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                     } else {
                         st.last_log_error.clone()
                     };
+                    let detail = if detail.starts_with("youtube-dl failed") && !st.resolve_error.is_empty() { youtube_reason(&st.resolve_error) } else { detail };
                     st.error = Some(detail);
                     st.loading = false;
                 }
@@ -1147,7 +1208,7 @@ fn wanted_lang(lang: &str) -> bool {
 }
 
 /// The caption track to turn on: English made by people, else Hebrew, else auto-generated.
-fn pick_sub(subs: &[(String, String, String, bool)]) -> Option<usize> {
+pub fn pick_sub(subs: &[(String, String, String, bool)]) -> Option<usize> {
     let find = |f: &dyn Fn(&str, bool) -> bool| subs.iter().position(|(l, _, _, auto)| f(l, *auto));
     find(&|l, a| l.starts_with("en") && !a).or_else(|| find(&|l, a| (l.starts_with("he") || l.starts_with("iw")) && !a)).or_else(|| find(&|l, _| wanted_lang(l)))
 }
@@ -1278,4 +1339,23 @@ vec4 hook() {
 }
 "#;
     shader.replace("@WIDE", &wide).replace("@A", &format!("{a}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn youtube_reason_drops_the_yt_dlp_prefix() {
+        assert_eq!(super::youtube_reason("[youtube] jfKfPfyJRdk: This live stream recording is not available."), "This live stream recording is not available.");
+        assert_eq!(super::youtube_reason("Video unavailable"), "Video unavailable");
+    }
+
+    #[test]
+    fn only_youtubes_own_refusals_skip_the_second_try() {
+        assert!(super::youtube_refused("[youtube] jfKfPfyJRdk: This live stream recording is not available."));
+        assert!(super::youtube_refused("[youtube] abc: Private video. Sign in if you've been granted access to this video"));
+        assert!(super::youtube_refused("[youtube] abc: Video unavailable. This video has been removed by the uploader"));
+        assert!(!super::youtube_refused("[youtube] abc: Unable to download API page: HTTP Error 503: Service Unavailable"));
+        assert!(!super::youtube_refused("[youtube] abc: Sign in to confirm you're not a bot"));
+        assert!(!super::youtube_refused("no yt-dlp"));
+    }
 }

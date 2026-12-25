@@ -24,6 +24,7 @@ mod store;
 mod streams;
 mod sys;
 mod theme;
+mod titlefmt;
 mod tools;
 mod views;
 mod watch;

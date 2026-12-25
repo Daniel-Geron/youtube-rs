@@ -49,11 +49,33 @@ pub mod icon {
     pub const SHORTS: &str = "\u{E945}";
     pub const COPY: &str = "\u{E8C8}";
     pub const LINK: &str = "\u{E71B}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const PEOPLE: &str = "\u{E716}";
+    pub const VIDEO: &str = "\u{E714}";
+    pub const TREND: &str = "\u{EAFC}";
+    pub const INFO: &str = "\u{E946}";
     pub const FORWARD: &str = "\u{E72A}";
     pub const MORE: &str = "\u{E712}";
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";
     pub const RESTORE: &str = "\u{E923}";
+    pub const SHUFFLE: &str = "\u{E8B1}";
+    pub const MOON: &str = "\u{E708}";
+    pub const BELL: &str = "\u{EA8F}";
+    pub const ADD: &str = "\u{E710}";
+    pub const TRANSCRIPT: &str = "\u{E8A4}";
+    pub const LIKE_ON: &str = "\u{F3BF}";
+    pub const DISLIKE_ON: &str = "\u{F3C0}";
+    pub const SORT: &str = "\u{EA37}";
+    pub const AMBIENT: &str = "\u{E706}";
+    pub const COMMENTS: &str = "\u{E90A}";
+    pub const FILTER: &str = "\u{E9E9}";
+    pub const SAVE: &str = "\u{E728}";
+    pub const SPEED: &str = "\u{EC4A}";
+    pub const QUALITY: &str = "\u{E9E9}";
+    pub const LEFT: &str = "\u{E76B}";
+    pub const RIGHT: &str = "\u{E76C}";
+    pub const REPLY: &str = "\u{E97A}";
 }
 
 #[derive(Clone, Copy)]

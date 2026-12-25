@@ -40,6 +40,18 @@ pub enum Codec {
     H264,
 }
 
+/// How titles are capitalized (DeArrow's title formatting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TitleFormat {
+    /// as written
+    Off,
+    /// "How NASA Built the James Webb Telescope" (DeArrow's default)
+    #[default]
+    TitleCase,
+    /// "How NASA built the James Webb telescope"
+    SentenceCase,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -96,6 +108,9 @@ pub struct Settings {
     // --- DeArrow
     pub dearrow_titles: bool,
     pub dearrow_thumbs: bool,
+    /// a frame from the video when nobody submitted a thumbnail (DeArrow's default)
+    pub dearrow_frames: bool,
+    pub title_format: TitleFormat,
     // --- Unhook
     pub hide_home: bool,
     pub hide_related: bool,
@@ -150,6 +165,8 @@ impl Default for Settings {
             dislikes: true,
             dearrow_titles: true,
             dearrow_thumbs: true,
+            dearrow_frames: true,
+            title_format: TitleFormat::TitleCase,
             hide_home: false,
             hide_related: false,
             hide_comments: false,

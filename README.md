@@ -61,7 +61,7 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 | **uBlock Origin** | No ads in videos, and no promoted results in search and feeds. |
 | **Return YouTube Dislike** | Dislike counts and the like/dislike ratio bar. |
 | **SponsorBlock** | Skips sponsors automatically, with an **Unskip** button. Each category can be skipped, shown in the seek bar or turned off. Also has **Jump to highlight**, mute segments and a segment list under the description. |
-| **DeArrow** | Community titles and thumbnails instead of clickbait. Hover the title on the watch page to see the original. |
+| **DeArrow** | Community titles and thumbnails instead of clickbait, a frame from the video where nobody submitted a thumbnail, and titles in title case or sentence case instead of all caps. Hover the title on the watch page to see the original. |
 | **Unhook** | Hide the home feed, related videos, comments, Shorts, mixes, live streams, descriptions or watched videos. |
 | **Video Speed Controller** | Speed shortcuts (see [Keyboard](#keyboard)), Shift+wheel over the video, and a remembered speed. |
 | **Enhancer for YouTube / Improve YouTube** | Default quality (144p to 4K) and codec, audio-only mode, loop, screenshots, theater mode, mouse-wheel volume and keep on top. |
@@ -75,15 +75,22 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 - Up next countdown when a video ends, with Cancel and Play now
 - The video shrinks into the corner while you read the comments
 - Ambient mode: the video's colors glow around the player, and fill the black bars in full screen
-- Chapters on the seek bar, captions, and resume where you left off (Home offers the video you left partway)
+- Chapters on the seek bar, and resume where you left off (Home offers the video you left partway)
+- Most replayed: hover the seek bar to see which parts people watch again
+- Captions in every language the video has, and a transcript you can search and click to jump to
+- Sleep timer, speed, quality, captions and ambient mode in the player's settings menu
+- Shuffle and loop a playlist, or start one on a random video
+- Shorts play in a tall player of their own: the wheel or ↑ / ↓ goes to the next one, with the comments beside it
+- Thumbnails play a preview when you hover them
 - Click the clock to see the time left
 - Loud videos turned down to YouTube's loudness target
 - Windows media controls and keyboard media keys
 
 ### Browsing
 
-- Search with suggestions and filters, or paste any YouTube link (Ctrl+V works anywhere)
-- Channels, playlists, comments with replies, and endless related videos
+- Search with suggestions, chips and YouTube's filters (upload date, type, length, features, sort), or paste any YouTube link (Ctrl+V works anywhere)
+- Channels with their banner, links and About, their Shorts, Playlists and Posts, and search inside a channel
+- Playlists, comments with replies, and endless related videos with YouTube's chips
 - Searchable history, and Watch later (the clock on a thumbnail, or middle-click)
 - Undo after unsubscribing or removing a video from Watch later or history
 - Downloads with speed and time left, Cancel and Try again
@@ -94,8 +101,9 @@ If videos stop playing one day, YouTube probably changed something: run `winget 
 
 Go to **Settings → Your YouTube account → Sign in with Firefox** (or Chrome / Edge / Brave). With Firefox, this copies the YouTube cookies you already have there. Chrome, Edge and Brave don't let other apps read their cookies, so they open a window where you sign in once.
 
-- Home, Up next and related videos are personal to you.
-- Likes, subscriptions and Watch later change your real account.
+- Home, Up next and related videos are personal to you, with YouTube's topic chips on Home.
+- Likes, subscriptions, Watch later and **Save** (to any of your playlists, or a new one) change your real account.
+- The bell shows your notifications.
 - What you watch goes into your YouTube history (you can turn this off in Settings).
 - More than one channel on your account (a brand channel)? Pick the one to use from your picture's menu, or in Settings.
 
@@ -122,7 +130,7 @@ Home is then a private subscription feed, stored only on this computer. Subscrib
 | R | reset speed to 1× (again: back to your speed) |
 | G | preferred speed (1.8×) |
 | V | show / hide the speed |
-| ↑ / ↓ | volume |
+| ↑ / ↓ | volume (on a Short: previous / next Short) |
 | M | mute |
 | C | captions |
 | F, double-click | full screen |

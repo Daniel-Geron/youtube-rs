@@ -263,6 +263,18 @@ impl Images {
         1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
     }
 
+    /// The texture for `url` if it has already loaded (never asks for it).
+    pub fn peek(&mut self, url: &str) -> Option<TextureHandle> {
+        let frame = self.frame;
+        match self.map.get_mut(url) {
+            Some(Entry::Ready(t, used, _)) => {
+                *used = frame;
+                Some(t.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub fn failed(&self, url: &str) -> bool {
         matches!(self.map.get(url), Some(Entry::Failed))
     }

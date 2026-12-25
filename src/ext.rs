@@ -201,50 +201,92 @@ pub struct Branding {
     pub title: Option<String>,
     /// time (seconds) of the crowd-sourced thumbnail frame
     pub thumb_time: Option<f64>,
+    /// voters said the original thumbnail is fine: keep it
+    pub thumb_original: bool,
+    /// where in the video (0–1) the frame shown when nobody submitted a thumbnail is
+    pub random_time: f64,
+    /// the video's length in seconds, if DeArrow knows it
+    pub duration: Option<f64>,
 }
 
-/// DeArrow's title and thumbnail for many videos sharing a hash prefix (one request).
+/// DeArrow's title and thumbnail, asked by hash prefix so the server doesn't learn which video
+/// it's for. As the extension does: only the top title and thumbnail count, and only if they
+/// aren't voted down (unless locked).
 pub fn branding(id: &str) -> Branding {
+    let none = Branding { random_time: random_time(id), ..Default::default() };
     let prefix = &sha256_hex(id)[..4];
-    let Ok(body) = get_text(&format!("https://sponsor.ajay.app/api/branding/{prefix}")) else { return Branding::default() };
-    let Ok(v) = serde_json::from_str::<Value>(&body) else { return Branding::default() };
-    let Some(b) = v.get(id) else { return Branding::default() };
-    let usable = |x: &&Value| {
-        let votes = x.get("votes").and_then(Value::as_i64).unwrap_or(0);
-        let locked = x.get("locked").and_then(Value::as_bool).unwrap_or(false);
-        votes >= 0 || locked
+    let Ok(body) = get_text(&format!("https://sponsor.ajay.app/api/branding/{prefix}?fetchAll=true")) else { return none };
+    let Ok(v) = serde_json::from_str::<Value>(&body) else { return none };
+    let Some(b) = v.get(id) else { return none };
+    let top = |key: &str| {
+        b.get(key).and_then(Value::as_array).and_then(|a| a.first()).filter(|x| {
+            let votes = x.get("votes").and_then(Value::as_i64).unwrap_or(0);
+            votes >= 0 || x.get("locked").and_then(Value::as_bool).unwrap_or(false)
+        })
     };
-    let title = b.get("titles").and_then(Value::as_array).and_then(|t| t.iter().find(usable)).and_then(|t| {
-        if t.get("original").and_then(Value::as_bool).unwrap_or(false) {
-            return None;
-        }
-        t.get("title").and_then(Value::as_str).map(clean_title)
-    });
-    let thumb_time = b.get("thumbnails").and_then(Value::as_array).and_then(|t| t.iter().find(usable)).and_then(|t| {
-        if t.get("original").and_then(Value::as_bool).unwrap_or(false) {
-            return None;
-        }
-        t.get("timestamp").and_then(Value::as_f64)
-    });
-    Branding { title, thumb_time }
-}
-
-/// DeArrow marks words that must keep their casing with a leading `>`; drop the markers.
-fn clean_title(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    let mut prev_space = true;
-    for c in t.chars() {
-        if c == '>' && prev_space {
-            continue;
-        }
-        prev_space = c.is_whitespace();
-        out.push(c);
+    let original = |x: &Value| x.get("original").and_then(Value::as_bool).unwrap_or(false);
+    let title = top("titles").filter(|t| !original(t)).and_then(|t| t.get("title")?.as_str()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let thumb = top("thumbnails");
+    Branding {
+        title,
+        thumb_time: thumb.filter(|t| !original(t)).and_then(|t| t.get("timestamp")?.as_f64()),
+        thumb_original: thumb.is_some_and(original),
+        random_time: b.get("randomTime").and_then(Value::as_f64).unwrap_or(none.random_time),
+        duration: b.get("videoDuration").and_then(Value::as_f64).filter(|d| *d > 0.0),
     }
-    out.trim().to_string()
 }
 
-pub fn dearrow_thumb_url(id: &str, time: f64) -> String {
-    format!("https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID={id}&time={time}")
+/// Where DeArrow takes a video's frame when it has no data for it: the extension seeds the
+/// Alea generator (Johannes Baagøe's, MIT) with the video id, so the same frame is asked for,
+/// one the thumbnail server has likely made already.
+pub fn random_time(id: &str) -> f64 {
+    // Baagøe's Mash: the seed string to numbers in [0, 1)
+    let mut n: f64 = 4022871197.0; // 0xefc8249d
+    let mut mash = |data: &str| {
+        for c in data.encode_utf16() {
+            n += c as f64;
+            let mut h = 0.02519603282416938 * n;
+            n = uint32(h);
+            h -= n;
+            h *= n;
+            n = uint32(h);
+            h -= n;
+            n += h * 4294967296.0;
+        }
+        uint32(n) * 2.3283064365386963e-10
+    };
+    let (mut s0, mut s1, mut s2) = (mash(" "), mash(" "), mash(" "));
+    for s in [&mut s0, &mut s1, &mut s2] {
+        *s -= mash(id);
+        if *s < 0.0 {
+            *s += 1.0;
+        }
+    }
+    // the generator's first number (c starts at 1)
+    let t = 2091639.0 * s0 + 2.3283064365386963e-10;
+    let r = t - t.floor();
+    // not past 90 % of the video
+    if r > 0.9 { r - 0.9 } else { r }
+}
+
+/// JavaScript's `x >>> 0`.
+fn uint32(x: f64) -> f64 {
+    (x.trunc().rem_euclid(4294967296.0)).floor()
+}
+
+/// A frame from DeArrow's thumbnail server. It only has frames someone asked for before (it
+/// answers 204 otherwise); `random`: the frame for a video without a submitted thumbnail, which
+/// the extension marks as such.
+pub fn dearrow_thumb_url(id: &str, time: f64, random: bool) -> String {
+    let official = if random { "&officialTime=true" } else { "" };
+    format!("https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID={id}&time={time}{official}")
+}
+
+/// One of the three frames YouTube itself takes from every video (at a quarter, half and three
+/// quarters), the nearest to `at` (0–1).
+pub fn youtube_frame_url(id: &str, at: f64) -> String {
+    let n = if at < 0.375 { 1 } else if at < 0.625 { 2 } else { 3 };
+    format!("https://i.ytimg.com/vi/{id}/hq{n}.jpg")
 }
 
 #[cfg(test)]
@@ -261,8 +303,30 @@ mod tests {
     }
 
     #[test]
-    fn dearrow_markers() {
-        assert_eq!(clean_title(">iPhone review: the >USB-C one"), "iPhone review: the USB-C one");
-        assert_eq!(clean_title("a -> b"), "a -> b");
+    fn dearrow_random_time() {
+        // the same numbers as seedrandom's alea(id)() in JavaScript (checked with Node)
+        for (id, want) in RANDOM_TIMES {
+            assert!((random_time(id) - want).abs() < 1e-12, "{id}: {} != {want}", random_time(id));
+        }
+    }
+
+    const RANDOM_TIMES: [(&str, f64); 5] = [
+        ("eRsGyueVLvQ", 0.5700950168538839),
+        ("aqz-KE-bpKQ", 0.07200459996238351),
+        ("dQw4w9WgXcQ", 0.5678500605281442),
+        ("jNQXAC9IVRw", 0.8537647312041372),
+        ("_-zZ09aB3c4", 0.32137410854920745),
+    ];
+
+    /// DeArrow's servers answer as the app expects (run with `--ignored`; needs the internet).
+    #[test]
+    #[ignore]
+    fn dearrow_live() {
+        // Rick Astley's video has a locked title and thumbnail
+        let b = branding("dQw4w9WgXcQ");
+        assert!(b.title.is_some() && b.thumb_time.is_some(), "{b:?}");
+        let png = crate::yt::get_bytes(&dearrow_thumb_url("dQw4w9WgXcQ", b.thumb_time.unwrap(), false)).unwrap();
+        assert!(image::load_from_memory(&png).is_ok());
+        assert!(image::load_from_memory(&crate::yt::get_bytes(&youtube_frame_url("dQw4w9WgXcQ", 0.5)).unwrap()).is_ok());
     }
 }

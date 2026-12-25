@@ -671,6 +671,64 @@ pub fn is_live(id: &str) -> bool {
     live_source(id).is_some()
 }
 
+/// A video's caption tracks, when its streams were looked up: (language, name, url, auto).
+pub fn caption_tracks(id: &str) -> Vec<(String, String, String, bool)> {
+    if let Some(Slot::Ready(_, Ok(i))) = ios_cache().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        if !i.subs.is_empty() {
+            return i.subs.clone();
+        }
+    }
+    let prefix = format!("{id}|");
+    ytdlp_cache().lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(k, (_, r))| match r {
+        Some(Ok(c)) if k.starts_with(&prefix) && !c.subs.is_empty() => Some(c.subs.clone()),
+        _ => None,
+    }).unwrap_or_default()
+}
+
+/// The lines of a caption track, for the transcript: (start in seconds, text).
+pub fn transcript(url: &str) -> Result<Vec<(f64, String)>, String> {
+    let url = if url.contains("fmt=") {
+        let (a, b) = url.split_once("fmt=").unwrap_or((url, ""));
+        format!("{a}fmt=json3{}", b.find('&').map_or("", |i| &b[i..]))
+    } else {
+        format!("{url}&fmt=json3")
+    };
+    let mut r = agent().get(&url).call().map_err(|e| e.to_string())?;
+    if r.status() != 200 {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    let body = r.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| e.to_string())?;
+    if body.trim().is_empty() {
+        return Err("YouTube sent an empty transcript".into());
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(json3_lines(&v))
+}
+
+/// YouTube's json3 captions: an event per line (auto-generated ones a word per segment, and
+/// events that only break the line).
+fn json3_lines(v: &Value) -> Vec<(f64, String)> {
+    let mut out: Vec<(f64, String)> = vec![];
+    for e in v.get("events").and_then(Value::as_array).into_iter().flatten() {
+        let Some(segs) = e.get("segs").and_then(Value::as_array) else { continue };
+        let text: String = segs.iter().filter_map(|s| s.get("utf8").and_then(Value::as_str)).collect();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        let t = e.get("tStartMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+        // (an event that adds to the line before it)
+        match out.last_mut() {
+            Some(last) if e.get("aAppend").is_some() => {
+                last.1.push(' ');
+                last.1.push_str(&text);
+            }
+            _ => out.push((t, text)),
+        }
+    }
+    out
+}
+
 /// Forgets a video's streams (after they failed to play).
 pub fn forget(id: &str) {
     ios_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
@@ -900,6 +958,18 @@ mod tests {
     }
 
     #[test]
+    fn transcript_lines() {
+        let v = json!({"events": [
+            {"tStartMs": 0, "dDurationMs": 4000, "id": 1, "wpWinPosId": 1},
+            {"tStartMs": 1200, "dDurationMs": 3000, "wWinId": 1, "segs": [{"utf8": "never"}, {"utf8": " gonna", "tOffsetMs": 400}]},
+            {"tStartMs": 3100, "dDurationMs": 900, "wWinId": 1, "aAppend": 1, "segs": [{"utf8": "\n"}]},
+            {"tStartMs": 4200, "dDurationMs": 2000, "segs": [{"utf8": "give you\nup"}]},
+            {"tStartMs": 6200, "dDurationMs": 2000, "aAppend": 1, "segs": [{"utf8": "again"}]}
+        ]});
+        assert_eq!(json3_lines(&v), vec![(1.2, "never gonna".to_string()), (4.2, "give you up again".to_string())]);
+    }
+
+    #[test]
     fn storyboard_spec() {
         let sb = Storyboard::parse("https://i.ytimg.com/sb/X/storyboard3_L$L/$N.jpg?sqp=a|48#27#100#10#10#0#default#rs$A|80#45#400#10#10#10000#M$M#rs$B|160#90#400#5#5#10000#M$M#rs$C").unwrap();
         assert_eq!((sb.w, sb.h), (160, 90));
@@ -920,6 +990,29 @@ mod tests {
         let t = Instant::now();
         resolve(&id, &pref, "b", 0.0).unwrap();
         println!("  again {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn transcript_live() {
+        let pref = Pref { max_height: 720, codec: Codec::NoAv1, audio_only: false, live_from_start: false, normalize: true };
+        for id in std::env::var("VIDS").unwrap_or("dQw4w9WgXcQ,jNQXAC9IVRw".into()).split(',') {
+            let _ = resolve(id, &pref, "b", 0.0);
+            let tracks = caption_tracks(id);
+            println!("{id}: {} tracks {:?}", tracks.len(), tracks.iter().map(|t| (&t.0, t.3)).collect::<Vec<_>>());
+            let t = &tracks[crate::player::pick_sub(&tracks).unwrap_or(0)];
+            let lines = transcript(&t.2).unwrap();
+            println!("  {} lines, first {:?}", lines.len(), &lines[..lines.len().min(3)]);
+            assert!(lines.len() > 3);
+            for t in tracks.iter().filter(|t| t.0.starts_with("de")) {
+                let lines = transcript(&t.2).unwrap();
+                println!("  {}: {:?}", t.1, &lines[..lines.len().min(3)]);
+            }
+            if let Some(a) = tracks.iter().find(|t| t.3) {
+                let lines = transcript(&a.2).unwrap();
+                println!("  auto: {} lines, first {:?}", lines.len(), &lines[..lines.len().min(4)]);
+            }
+        }
     }
 
     #[test]

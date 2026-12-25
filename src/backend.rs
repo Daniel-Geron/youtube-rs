@@ -143,7 +143,8 @@ impl Script {
                     }),
                     "k" => {
                         let (mods, name) = match (arg.strip_prefix("ctrl+"), arg.strip_prefix("shift+")) {
-                            (Some(n), _) => (Modifiers::CTRL, n),
+                            // (as winit sends it on Windows: Ctrl is also the command key)
+                            (Some(n), _) => (Modifiers::CTRL | Modifiers::COMMAND, n),
                             (_, Some(n)) => (Modifiers::SHIFT, n),
                             _ => (Modifiers::NONE, arg),
                         };

@@ -122,6 +122,14 @@ pub struct Video {
     pub avatar: String,
     #[serde(skip)]
     pub snippet: String,
+    /// "New", "4K", "CC" (search results), and whether the channel is verified
+    #[serde(skip)]
+    pub badges: Vec<String>,
+    #[serde(skip)]
+    pub verified: bool,
+    /// the dated part of a list it's in ("Today", "Yesterday", "Dec 17": your history)
+    #[serde(skip)]
+    pub section: String,
     /// play this file instead of the stream (a download)
     #[serde(skip)]
     pub file: Option<std::path::PathBuf>,
@@ -199,6 +207,100 @@ pub enum Item {
 pub struct Page {
     pub items: Vec<Item>,
     pub cont: Option<String>,
+    /// the filter chips above the list (Home's topics, the related videos' "From <channel>")
+    pub chips: Vec<Chip>,
+    /// a channel's posts (its Posts tab)
+    pub posts: Vec<Post>,
+}
+
+/// A post on a channel's Posts tab: text, and maybe a picture, a poll or a video.
+#[derive(Clone, Debug, Default)]
+pub struct Post {
+    pub id: String,
+    pub author: String,
+    pub author_id: String,
+    pub avatar: String,
+    pub text: String,
+    /// "2 years ago (edited)"
+    pub published: String,
+    pub likes: String,
+    pub comments: String,
+    /// the pictures (more than one: a carousel)
+    pub images: Vec<String>,
+    pub video: Option<Video>,
+    /// a poll's choices, and "195K votes"
+    pub poll: Vec<String>,
+    pub votes: String,
+}
+
+fn post_renderer(r: &Value) -> Option<Post> {
+    let id = s(r, "postId");
+    if id.is_empty() {
+        return None;
+    }
+    let att = r.get("backstageAttachment");
+    let images = att
+        .map(|a| {
+            let mut pics = vec![];
+            find_all(a, "backstageImageRenderer", &mut pics);
+            pics.iter().map(|p| last_thumb(p.get("image"))).filter(|u| !u.is_empty()).collect()
+        })
+        .unwrap_or_default();
+    let poll = att.and_then(|a| find(a, "pollRenderer"));
+    Some(Post {
+        id,
+        author: r.get("authorText").map(text).unwrap_or_default(),
+        author_id: r.pointer("/authorEndpoint/browseEndpoint/browseId").and_then(Value::as_str).unwrap_or("").to_string(),
+        avatar: last_thumb(r.get("authorThumbnail")),
+        text: r.get("contentText").map(post_text).unwrap_or_default(),
+        published: r.get("publishedTimeText").map(text).unwrap_or_default(),
+        likes: r.get("voteCount").map(text).unwrap_or_default(),
+        comments: r.pointer("/actionButtons/commentActionButtonsRenderer/replyButton/buttonRenderer/text").map(text).unwrap_or_default(),
+        images,
+        video: att.and_then(|a| find(a, "videoRenderer")).and_then(video_renderer),
+        poll: poll.and_then(|p| p.get("choices")).and_then(Value::as_array).map(|c| c.iter().map(|c| c.get("text").map(text).unwrap_or_default()).collect()).unwrap_or_default(),
+        votes: poll.and_then(|p| p.get("totalVotes")).map(text).unwrap_or_default(),
+    })
+}
+
+/// A post's text, with each link's real address where YouTube shows it shortened.
+fn post_text(v: &Value) -> String {
+    let Some(runs) = v.get("runs").and_then(Value::as_array) else { return text(v) };
+    runs.iter()
+        .map(|r| {
+            let shown = s(r, "text");
+            let url = r.pointer("/navigationEndpoint/urlEndpoint/url").and_then(Value::as_str).and_then(real_url);
+            match url {
+                Some(u) if shown.contains('.') && !shown.contains(char::is_whitespace) => u,
+                _ => shown,
+            }
+        })
+        .collect()
+}
+
+/// A filter chip: its label and the continuation that loads its list (None: the list as it
+/// first came, "All").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chip {
+    pub label: String,
+    pub token: Option<String>,
+}
+
+/// The chips in a chip bar (`feedFilterChipBarRenderer`, `relatedChipCloudRenderer`, a
+/// search's `chipCloudRenderer`).
+fn chips_in(bar: &Value) -> Vec<Chip> {
+    let mut found = vec![];
+    find_all(bar, "chipCloudChipRenderer", &mut found);
+    found
+        .into_iter()
+        .filter_map(|c| {
+            let label = c.get("text").map(text).unwrap_or_default();
+            let token = c.pointer("/navigationEndpoint/continuationCommand/token").and_then(Value::as_str).map(str::to_string);
+            let selected = c.get("isSelected").and_then(Value::as_bool).unwrap_or(false);
+            // ("Custom feed" asks for a topic in a dialog of its own)
+            (!label.is_empty() && (token.is_some() || selected) && label != "Custom feed").then(|| Chip { label, token: if selected { None } else { token } })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,6 +319,8 @@ pub struct Watch {
     pub liked: Option<bool>,
     /// signed in: whether you're subscribed to the channel
     pub subscribed: Option<bool>,
+    /// "Most replayed": how much each stretch of the video is watched (0–1), in order
+    pub heatmap: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -259,6 +363,48 @@ pub struct Channel {
     /// the tab's sort orders ("Latest", "Popular", "Oldest"): label, the token that loads
     /// the videos in that order, and whether it's the one shown
     pub sorts: Vec<(String, String, bool)>,
+    /// the banner picture across the top of the page
+    pub banner: String,
+    /// the first of its links ("fireship.dev", its address) and "and 2 more links"
+    pub links: Option<(String, String, String)>,
+    /// the token that loads its About (every link, when it joined, its views)
+    pub about: String,
+}
+
+/// A channel's About, as YouTube shows it under "...more".
+#[derive(Clone, Debug, Default)]
+pub struct About {
+    /// each link's title ("Courses"), what it shows ("fireship.dev") and its address
+    pub links: Vec<(String, String, String)>,
+    /// "847,749,817 views", "Joined Apr 7, 2017", "United States"
+    pub views: String,
+    pub joined: String,
+    pub country: String,
+}
+
+/// Loads a channel's About from the token of its "...more".
+pub fn channel_about(token: &str) -> Result<About, String> {
+    let v = post("browse", json!({ "continuation": token }))?;
+    let a = find(&v, "aboutChannelViewModel").ok_or("YouTube sent no About for this channel")?;
+    let text = |k: &str| a.get(k).map(|t| t.get("content").and_then(Value::as_str).or(t.as_str()).unwrap_or("").to_string()).unwrap_or_default();
+    let links = a
+        .get("links")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let m = l.get("channelExternalLinkViewModel")?;
+            let title = m.pointer("/title/content").and_then(Value::as_str).unwrap_or("").to_string();
+            let label = m.pointer("/link/content").and_then(Value::as_str)?.to_string();
+            let url = m
+                .pointer("/link/commandRuns/0/onTap/innertubeCommand/urlEndpoint/url")
+                .and_then(Value::as_str)
+                .and_then(real_url)
+                .unwrap_or_else(|| if label.contains("://") { label.clone() } else { format!("https://{label}") });
+            Some((title, label, url))
+        })
+        .collect();
+    Ok(About { links, views: text("viewCountText"), joined: text("joinedDateText"), country: text("country") })
 }
 
 // ------------------------------------------------------------------ JSON helpers
@@ -455,7 +601,20 @@ fn video_renderer(r: &Value) -> Option<Video> {
     let mut badges = vec![];
     find_all(r, "metadataBadgeRenderer", &mut badges);
     live |= badges.iter().any(|b| s(b, "style") == "BADGE_STYLE_TYPE_LIVE_NOW");
-    let views = r.get("shortViewCountText").or_else(|| r.get("viewCountText")).map(text).unwrap_or_default();
+    let verified = badges.iter().any(|b| s(b, "style").starts_with("BADGE_STYLE_TYPE_VERIFIED"));
+    // the plain ones ("New", "4K", "CC"), and the newer kind; not "28 products" (shopping)
+    let mut vms = vec![];
+    find_all(r, "badgeViewModel", &mut vms);
+    let mut labels: Vec<String> = badges.iter().filter(|b| s(b, "style") == "BADGE_STYLE_TYPE_SIMPLE").map(|b| s(b, "label")).chain(vms.iter().map(|b| s(b, "badgeText"))).filter(|l| !l.is_empty() && !l.contains("product")).collect();
+    labels.dedup();
+    let mut views = r.get("shortViewCountText").or_else(|| r.get("viewCountText")).map(text).unwrap_or_default();
+    let mut published = r.get("publishedTimeText").map(text).unwrap_or_default();
+    // a playlist's rows say both in one line: "1.2M views • 3 years ago"
+    if let (true, Some(info)) = (views.is_empty() && published.is_empty(), r.get("videoInfo").map(text)) {
+        let mut parts = info.split(" • ").map(str::trim);
+        views = parts.next().unwrap_or("").to_string();
+        published = parts.next().unwrap_or("").to_string();
+    }
     Some(Video {
         id,
         title: r.get("title").map(text).unwrap_or_default(),
@@ -463,7 +622,7 @@ fn video_renderer(r: &Value) -> Option<Video> {
         channel_id: byline.map(channel_id_in).unwrap_or_default(),
         duration: if live { String::new() } else { duration },
         views,
-        published: r.get("publishedTimeText").map(text).unwrap_or_default(),
+        published,
         ts: 0,
         short: false,
         live,
@@ -471,6 +630,9 @@ fn video_renderer(r: &Value) -> Option<Video> {
         feedback: None,
         avatar: last_thumb(find(r, "channelThumbnailWithLinkRenderer").and_then(|c| c.get("thumbnail"))),
         snippet: r.pointer("/detailedMetadataSnippets/0/snippetText").or_else(|| r.get("descriptionSnippet")).map(text).unwrap_or_default(),
+        badges: labels,
+        verified,
+        section: String::new(),
         file: None,
     })
 }
@@ -501,6 +663,8 @@ fn lockup(r: &Value) -> Option<Item> {
     match kind.as_str() {
         "LOCKUP_CONTENT_TYPE_VIDEO" if is_video_id(&id) => {
             let mut v = Video { id, title, channel_id: channel_id_in(meta), feedback: feedback_tokens(meta), ..Default::default() };
+            // the channel's picture beside the title
+            v.avatar = last_thumb(meta.pointer("/image/decoratedAvatarViewModel/avatar/avatarViewModel/image"));
             if let Some(img) = r.get("contentImage") {
                 v.progress = find(img, "thumbnailOverlayProgressBarViewModel").and_then(|o| o.get("startPercent")).and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
             }
@@ -508,6 +672,9 @@ fn lockup(r: &Value) -> Option<Item> {
                 let l = p.to_lowercase();
                 if l.contains("view") || l.contains("watching") {
                     v.views = p;
+                } else if is_count(&p) && !v.channel.is_empty() {
+                    // (the related videos now say just "47K")
+                    v.views = format!("{p} views");
                 } else if l.contains("ago") || l.starts_with("streamed") || l.starts_with("premiere") || l.starts_with("scheduled") {
                     v.published = p;
                 } else if v.channel.is_empty() && !l.contains("playlist") {
@@ -530,6 +697,12 @@ fn lockup(r: &Value) -> Option<Item> {
         }
         _ => None,
     }
+}
+
+/// "47K", "1.2M", "396" or "1,024": a bare view count.
+fn is_count(p: &str) -> bool {
+    let n = p.trim_end_matches(['K', 'M', 'B']);
+    !n.is_empty() && n.len() + 1 >= p.len() && n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
 }
 
 /// The "Not interested" and "Don't recommend channel" tokens from a video's menu.
@@ -659,6 +832,26 @@ pub fn collect(v: &Value, page: &mut Page) {
                             page.items.push(Item::Playlist(p));
                         }
                     }
+                    // a dated part of your history: its videos keep its title ("Today")
+                    "itemSectionRenderer" => {
+                        let start = page.items.len();
+                        collect(x, page);
+                        if let Some(title) = x.pointer("/header/itemSectionHeaderRenderer/title").map(text).filter(|t| !t.is_empty()) {
+                            for i in &mut page.items[start..] {
+                                if let Item::Video(v) = i {
+                                    if v.section.is_empty() {
+                                        v.section = title.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (a post's own video stays in the post)
+                    "backstagePostRenderer" => {
+                        if let Some(p) = post_renderer(x) {
+                            page.posts.push(p);
+                        }
+                    }
                     "radioRenderer" | "compactRadioRenderer" => {
                         if let Some(p) = playlist_renderer(x, true) {
                             page.items.push(Item::Playlist(p));
@@ -698,47 +891,102 @@ fn dedupe(page: &mut Page) {
 
 // ------------------------------------------------------------------ endpoints
 
+/// What a search is narrowed to, as YouTube's chips and Filters panel set it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SearchFilter {
-    #[default]
-    All,
-    Videos,
-    Channels,
-    Playlists,
-    Recent,
+pub struct SearchFilter {
+    /// 0 anything, 1 videos, 9 Shorts, 2 channels, 3 playlists, 4 movies
+    pub kind: u8,
+    /// 0 any time, 2 today, 3 this week, 4 this month, 5 this year
+    pub upload: u8,
+    /// 0 any length, 4 under 3 minutes, 5 3–20 minutes, 2 over 20 minutes
+    pub duration: u8,
+    /// 0 relevance, 3 popularity
+    pub sort: u8,
+    /// features, one bit per field of YouTube's filters message (see `FEATURES`)
+    pub features: u32,
 }
 
 impl SearchFilter {
-    pub const ALL: [SearchFilter; 5] = [Self::All, Self::Videos, Self::Channels, Self::Playlists, Self::Recent];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Videos => "Videos",
-            Self::Channels => "Channels",
-            Self::Playlists => "Playlists",
-            Self::Recent => "Newest",
+    // The Filters panel, as YouTube's lists it now: label and value (for features, the
+    // field number).
+    pub const KINDS: [(&'static str, u8); 5] = [("Videos", 1), ("Shorts", 9), ("Channels", 2), ("Playlists", 3), ("Movies", 4)];
+    pub const DURATION: [(&'static str, u8); 3] = [("Under 3 minutes", 4), ("3–20 minutes", 5), ("Over 20 minutes", 2)];
+    pub const UPLOAD: [(&'static str, u8); 4] = [("Today", 2), ("This week", 3), ("This month", 4), ("This year", 5)];
+    pub const FEATURES: [(&'static str, u32); 11] = [("Live", 8), ("4K", 14), ("HD", 4), ("Subtitles/CC", 5), ("Creative Commons", 6), ("360°", 15), ("VR180", 26), ("3D", 7), ("HDR", 25), ("Location", 23), ("Purchased", 9)];
+    pub const SORT: [(&'static str, u8); 2] = [("Relevance", 0), ("Popularity", 3)];
+
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    /// How many filters are set.
+    pub fn panel_count(self) -> usize {
+        (self.kind > 0) as usize + (self.upload > 0) as usize + (self.duration > 0) as usize + (self.sort > 0) as usize + self.features.count_ones() as usize
+    }
+
+    /// YouTube's `params` for it: a small protobuf (sort = 1, filters = 2 { upload date = 1,
+    /// type = 2, duration = 3, features... }), in base64.
+    pub fn params(self) -> Option<String> {
+        fn varint(mut n: u32, out: &mut Vec<u8>) {
+            while n >= 0x80 {
+                out.push((n as u8 & 0x7f) | 0x80);
+                n >>= 7;
+            }
+            out.push(n as u8);
+        }
+        let mut f = vec![];
+        for (field, v) in [(1, self.upload), (2, self.kind), (3, self.duration)] {
+            if v > 0 {
+                varint(field << 3, &mut f);
+                varint(v as u32, &mut f);
+            }
+        }
+        for n in 1..32 {
+            if self.features & (1 << n) != 0 {
+                varint(n << 3, &mut f);
+                f.push(1);
+            }
+        }
+        let mut out = vec![];
+        if self.sort > 0 {
+            out.extend([0x08, self.sort]);
+        }
+        if !f.is_empty() {
+            out.push(0x12);
+            varint(f.len() as u32, &mut out);
+            out.extend(f);
+        }
+        (!out.is_empty()).then(|| base64(&out))
+    }
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
         }
     }
-    fn params(self) -> Option<&'static str> {
-        match self {
-            Self::All => None,
-            Self::Videos => Some("EgIQAQ%3D%3D"),
-            Self::Channels => Some("EgIQAg%3D%3D"),
-            Self::Playlists => Some("EgIQAw%3D%3D"),
-            Self::Recent => Some("CAISAhAB"),
-        }
-    }
+    out
 }
 
 pub fn search(query: &str, filter: SearchFilter) -> Result<Page, String> {
     let mut body = json!({ "query": query });
     if let Some(p) = filter.params() {
-        body["params"] = json!(p.replace("%3D", "="));
+        body["params"] = json!(p);
     }
     let v = post("search", body)?;
     let mut page = Page::default();
     collect(v.get("contents").unwrap_or(&v), &mut page);
     dedupe(&mut page);
+    // YouTube's chips (All, Shorts, Unwatched, Videos, Recently uploaded, Live)
+    page.chips = v.get("header").and_then(|h| find(h, "chipCloudRenderer")).map(chips_in).unwrap_or_default();
     Ok(page)
 }
 
@@ -795,6 +1043,11 @@ pub fn watch(id: &str, playlist: Option<&str>) -> Result<Watch, String> {
     }
     w.avatar = last_thumb(owner.get("thumbnail")).replace("=s176", "=s88");
     w.subs = owner.get("subscriberCountText").map(text).unwrap_or_default();
+    w.video.verified = owner.get("badges").is_some_and(|b| {
+        let mut found = vec![];
+        find_all(b, "metadataBadgeRenderer", &mut found);
+        found.iter().any(|b| s(b, "style").starts_with("BADGE_STYLE_TYPE_VERIFIED"))
+    });
     if let Some(vc) = find(&primary, "videoViewCountRenderer") {
         w.video.views = vc.get("viewCount").map(text).unwrap_or_default();
         w.video.live = vc.get("isLive").and_then(Value::as_bool).unwrap_or(false);
@@ -815,10 +1068,11 @@ pub fn watch(id: &str, playlist: Option<&str>) -> Result<Watch, String> {
     if let Some(sec) = results.get("secondaryResults") {
         collect(sec, &mut w.related);
         dedupe(&mut w.related);
+        w.related.chips = find(sec, "relatedChipCloudRenderer").map(chips_in).unwrap_or_default();
     }
     // testing only: YT_TEST_RELATED=query shows that search's results as the related videos
     if let Ok(q) = std::env::var("YT_TEST_RELATED") {
-        w.related = search(&q, SearchFilter::All)?;
+        w.related = search(&q, SearchFilter::default())?;
         w.related.cont = None;
     }
     // signed in: your like and subscription (kept in "entities" next to the page)
@@ -836,6 +1090,7 @@ pub fn watch(id: &str, playlist: Option<&str>) -> Result<Watch, String> {
     if let Some(sub) = subs.first() {
         w.subscribed = sub.get("subscribed").and_then(Value::as_bool);
     }
+    w.heatmap = heatmap(&v);
     // YouTube's own pick for what plays next (personal when signed in)
     if let Some(id) = results.pointer("/autoplay/autoplay/sets/0/autoplayVideo/watchEndpoint/videoId").and_then(Value::as_str) {
         w.autoplay = Some(id.to_string());
@@ -850,6 +1105,25 @@ pub fn watch(id: &str, playlist: Option<&str>) -> Result<Watch, String> {
         });
     }
     Ok(w)
+}
+
+/// The "Most replayed" graph's points (kept in the page's entities, for popular videos).
+fn heatmap(next: &Value) -> Vec<f32> {
+    let mut lists = vec![];
+    find_all(next, "macroMarkersListEntity", &mut lists);
+    let Some(list) = lists.into_iter().filter_map(|l| l.get("markersList")).find(|l| s(l, "markerType") == "MARKER_TYPE_HEATMAP") else { return vec![] };
+    let mut points: Vec<(f64, f32)> = list
+        .get("markers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let start = s(m, "startMillis").parse::<f64>().ok()?;
+            Some((start, m.get("intensityScoreNormalized")?.as_f64()? as f32))
+        })
+        .collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    points.into_iter().map(|p| p.1.clamp(0.0, 1.0)).collect()
 }
 
 /// Chapters from timestamps in a description ("0:00 Intro" lines), YouTube's rule: the
@@ -913,6 +1187,7 @@ fn browse_feed(id: &str) -> Result<Page, String> {
     let mut page = Page::default();
     collect(v.get("contents").unwrap_or(&v), &mut page);
     dedupe(&mut page);
+    page.chips = v.get("contents").and_then(|c| find(c, "feedFilterChipBarRenderer")).map(chips_in).unwrap_or_default();
     if page.items.is_empty() {
         return Err("YouTube returned an empty feed. Your sign-in may have expired: sign in again in Settings.".into());
     }
@@ -1014,9 +1289,106 @@ pub fn subscribe(channel_id: &str, on: bool) -> Result<(), String> {
 
 /// Adds a video to (or removes it from) your Watch later playlist.
 pub fn watch_later(id: &str, add: bool) -> Result<(), String> {
+    edit_playlist("WL", id, add)
+}
+
+/// Adds a video to (or removes it from) one of your playlists.
+pub fn edit_playlist(playlist: &str, id: &str, add: bool) -> Result<(), String> {
     let action = if add { json!({ "addedVideoId": id, "action": "ACTION_ADD_VIDEO" }) } else { json!({ "removedVideoId": id, "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID" }) };
-    let v = post("browse/edit_playlist", json!({ "playlistId": "WL", "actions": [action] }))?;
+    let v = post("browse/edit_playlist", json!({ "playlistId": playlist, "actions": [action] }))?;
     if v.get("status").and_then(Value::as_str).unwrap_or("STATUS_SUCCEEDED") == "STATUS_SUCCEEDED" { Ok(()) } else { Err("YouTube didn't accept the change".into()) }
+}
+
+/// One of your playlists in the "Save to" list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveOption {
+    pub id: String,
+    pub title: String,
+    /// "PRIVATE", "UNLISTED" or "PUBLIC"
+    pub privacy: String,
+    /// the video is in it
+    pub has: bool,
+}
+
+/// Your playlists (Watch later first), and which ones a video is in.
+pub fn save_options(id: &str) -> Result<Vec<SaveOption>, String> {
+    let v = post("playlist/get_add_to_playlist", json!({ "videoIds": [id], "excludeWatchLater": false }))?;
+    let out = save_options_in(&v);
+    if out.is_empty() && find(&v, "addToPlaylistRenderer").is_none() {
+        return Err("Sign in to save videos to your playlists.".into());
+    }
+    Ok(out)
+}
+
+fn save_options_in(v: &Value) -> Vec<SaveOption> {
+    let mut opts = vec![];
+    find_all(v, "playlistAddToOptionRenderer", &mut opts);
+    opts.iter()
+        .filter_map(|o| {
+            let id = s(o, "playlistId");
+            (!id.is_empty()).then(|| SaveOption {
+                title: o.get("title").map(text).filter(|t| !t.is_empty()).unwrap_or_else(|| if id == "WL" { "Watch later".into() } else { id.clone() }),
+                privacy: s(o, "privacy"),
+                has: !matches!(s(o, "containsSelectedVideos").as_str(), "" | "NONE"),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// One of your notifications (signed in).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Notification {
+    pub text: String,
+    /// "2 hours ago"
+    pub when: String,
+    pub avatar: String,
+    pub thumb: String,
+    /// where it leads ("/watch?v=…", "/@channel", …)
+    pub url: String,
+    pub read: bool,
+}
+
+/// Your notifications, newest first; with none, what YouTube says instead.
+pub fn notifications() -> Result<(Vec<Notification>, String), String> {
+    let v = post("notification/get_notification_menu", json!({ "notificationsMenuRequestType": "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX" }))?;
+    Ok(notifications_in(&v))
+}
+
+fn notifications_in(v: &Value) -> (Vec<Notification>, String) {
+    let mut found = vec![];
+    find_all(v, "notificationRenderer", &mut found);
+    let list = found
+        .iter()
+        .map(|n| {
+            let ep = n.get("navigationEndpoint");
+            let url = ep.and_then(|e| e.pointer("/commandMetadata/webCommandMetadata/url")).and_then(Value::as_str).map(str::to_string);
+            let video = ep.and_then(|e| e.pointer("/watchEndpoint/videoId")).and_then(Value::as_str);
+            Notification {
+                text: n.get("shortMessage").map(text).unwrap_or_default(),
+                when: n.get("sentTimeText").map(text).unwrap_or_default(),
+                avatar: last_thumb(n.get("thumbnail")),
+                thumb: last_thumb(n.get("videoThumbnail")),
+                url: url.or_else(|| video.map(|id| format!("/watch?v={id}"))).unwrap_or_default(),
+                read: n.get("read").and_then(Value::as_bool).unwrap_or(true),
+            }
+        })
+        .filter(|n| !n.text.is_empty())
+        .collect();
+    let empty = find(v, "backgroundPromoRenderer").map(|b| [b.get("title").map(text).unwrap_or_default(), b.get("bodyText").map(text).unwrap_or_default()].iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    (list, empty)
+}
+
+/// How many notifications you haven't seen.
+pub fn unseen_notifications() -> Result<u32, String> {
+    let v = post("notification/get_unseen_count", json!({}))?;
+    Ok(find(&v, "unseenCount").and_then(Value::as_u64).unwrap_or(0) as u32)
+}
+
+/// Makes a playlist with the video in it; its id.
+pub fn create_playlist(title: &str, privacy: &str, id: &str) -> Result<String, String> {
+    let v = post("playlist/create", json!({ "title": title, "privacyStatus": privacy, "videoIds": [id] }))?;
+    v.get("playlistId").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "YouTube didn't make the playlist".into())
 }
 
 /// Watch-history tracking for a video (signed in): the URLs youtube.com pings so the video
@@ -1168,16 +1540,21 @@ pub enum ChannelTab {
     Shorts,
     Live,
     Playlists,
+    Posts,
+    /// what a search within the channel found
+    Search,
 }
 
 impl ChannelTab {
-    pub const ALL: [ChannelTab; 4] = [Self::Videos, Self::Shorts, Self::Live, Self::Playlists];
+    pub const ALL: [ChannelTab; 5] = [Self::Videos, Self::Shorts, Self::Live, Self::Playlists, Self::Posts];
     pub fn label(self) -> &'static str {
         match self {
             Self::Videos => "Videos",
             Self::Shorts => "Shorts",
             Self::Live => "Live",
             Self::Playlists => "Playlists",
+            Self::Posts => "Posts",
+            Self::Search => "Search",
         }
     }
     fn params(self) -> &'static str {
@@ -1186,12 +1563,24 @@ impl ChannelTab {
             Self::Shorts => "EgZzaG9ydHPyBgUKA5oBAA==",
             Self::Live => "EgdzdHJlYW1z8gYECgJ6AA==",
             Self::Playlists => "EglwbGF5bGlzdHPyBgQKAkIA",
+            Self::Posts => "EgVwb3N0c_IGBAoCSgA=",
+            Self::Search => "EgZzZWFyY2jyBgQKAloA",
         }
     }
 }
 
 pub fn channel(id: &str, tab: ChannelTab) -> Result<Channel, String> {
     let v = post("browse", json!({ "browseId": id, "params": tab.params() }))?;
+    Ok(channel_from(&v, id, tab))
+}
+
+/// Searches within a channel's videos.
+pub fn channel_search(id: &str, query: &str) -> Result<Channel, String> {
+    let v = post("browse", json!({ "browseId": id, "params": ChannelTab::Search.params(), "query": query }))?;
+    Ok(channel_from(&v, id, ChannelTab::Search))
+}
+
+fn channel_from(v: &Value, id: &str, tab: ChannelTab) -> Channel {
     let mut ch = Channel::default();
     ch.info.id = id.to_string();
     if let Some(m) = v.pointer("/metadata/channelMetadataRenderer") {
@@ -1216,6 +1605,21 @@ pub fn channel(id: &str, tab: ChannelTab) -> Result<Channel, String> {
         if ch.info.avatar.is_empty() {
             ch.info.avatar = find(h, "avatarViewModel").map(|a| last_thumb(a.get("image"))).unwrap_or_default();
         }
+        // (sized 1060 to 2560 wide: the first past 1500 is sharp enough)
+        if let Some(srcs) = find(h, "imageBannerViewModel").and_then(|b| b.pointer("/image/sources")).and_then(Value::as_array) {
+            let pick = srcs.iter().find(|s| s.get("width").and_then(Value::as_u64).unwrap_or(0) >= 1500).or(srcs.last());
+            ch.banner = pick.map(|p| https(&s(p, "url"))).unwrap_or_default();
+        }
+        if let Some(a) = find(h, "attributionViewModel") {
+            let label = a.pointer("/text/content").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let url = a.pointer("/text/commandRuns/0/onTap/innertubeCommand/urlEndpoint/url").and_then(Value::as_str).and_then(real_url);
+            let more = a.pointer("/suffix/content").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if let Some(url) = url.filter(|_| !label.is_empty()) {
+                ch.links = Some((label, url, more));
+            }
+        }
+        // (both "...more" and "and 2 more links" open the About)
+        ch.about = find(h, "continuationCommand").and_then(|c| c.get("token")).and_then(Value::as_str).unwrap_or("").to_string();
     }
     ch.info.avatar = ch.info.avatar.replace("=s900", "=s176");
     // only the selected tab's content
@@ -1252,14 +1656,48 @@ pub fn channel(id: &str, tab: ChannelTab) -> Result<Channel, String> {
         }
     }
     dedupe(&mut ch.videos);
-    Ok(ch)
+    ch
 }
 
 pub struct Playlist {
     pub title: String,
     pub channel: String,
     pub description: String,
+    /// what YouTube says about it: "Private", "232 videos", "1,211 views", "Last updated on ..."
+    pub stats: Vec<String>,
     pub page: Page,
+}
+
+/// A playlist header's owner and numbers: the old header (Watch later, Liked videos) has them
+/// as fields, the new one as metadata parts ("by Someone"; "Playlist", "Private", "232 videos").
+fn playlist_header(h: &Value) -> (String, Vec<String>) {
+    if let Some(o) = h.get("playlistHeaderRenderer") {
+        let owner = o.get("ownerText").map(text).unwrap_or_default();
+        let mut stats: Vec<String> = ["numVideosText", "viewCountText"].iter().filter_map(|k| o.get(*k)).map(text).collect();
+        if let Some(b) = o.pointer("/byline").and_then(Value::as_array) {
+            stats.extend(b.iter().filter_map(|b| b.pointer("/playlistBylineRenderer/text")).map(text).filter(|t| t.starts_with("Last updated") || t.starts_with("Updated")));
+        }
+        stats.retain(|s| !s.is_empty());
+        stats.dedup();
+        return (owner, stats);
+    }
+    let mut parts = vec![];
+    find_all(h, "metadataParts", &mut parts);
+    let mut owner = String::new();
+    let mut stats = vec![];
+    for p in parts.iter().filter_map(|v| v.as_array()).flatten() {
+        if let Some(by) = p.pointer("/avatarStack/avatarStackViewModel/text/content").and_then(Value::as_str) {
+            owner = by.strip_prefix("by ").unwrap_or(by).trim().to_string();
+        } else if let Some(t) = p.pointer("/text/content").and_then(Value::as_str) {
+            let t = t.trim();
+            if let Some(by) = t.strip_prefix("by ") {
+                owner = by.to_string();
+            } else if !t.is_empty() && t != "Playlist" {
+                stats.push(t.to_string());
+            }
+        }
+    }
+    (owner, stats)
 }
 
 pub fn playlist(id: &str) -> Result<Playlist, String> {
@@ -1268,9 +1706,8 @@ pub fn playlist(id: &str) -> Result<Playlist, String> {
     collect(v.get("contents").unwrap_or(&v), &mut page);
     dedupe(&mut page);
     let title = v.pointer("/metadata/playlistMetadataRenderer/title").and_then(Value::as_str).unwrap_or("Playlist").to_string();
-    let channel = v.get("header").and_then(|h| find(h, "ownerText").or_else(|| find(h, "ownerName"))).map(text).unwrap_or_default();
-    // (newer page headers don't say whose it is: when every video is from one channel, that's it)
-    let mut channel = channel;
+    let (mut channel, stats) = v.get("header").map(playlist_header).unwrap_or_default();
+    // (a header that doesn't say whose it is: when every video is from one channel, that's it)
     if channel.is_empty() {
         let mut chans = page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.channel.as_str()) } else { None });
         if let Some(first) = chans.next().filter(|c| !c.is_empty()) {
@@ -1280,7 +1717,7 @@ pub fn playlist(id: &str) -> Result<Playlist, String> {
         }
     }
     let description = v.pointer("/metadata/playlistMetadataRenderer/description").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    Ok(Playlist { title, channel, description, page })
+    Ok(Playlist { title, channel, description, stats, page })
 }
 
 /// Channel ID for a `@handle`, `/c/name` or `/user/name` URL.
@@ -1328,6 +1765,136 @@ pub fn parse_link(input: &str) -> Option<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_params_match_youtube() {
+        let f = |kind, upload, duration, sort, features| SearchFilter { kind, upload, duration, sort, features }.params();
+        assert_eq!(f(0, 0, 0, 0, 0), None);
+        assert_eq!(f(1, 0, 0, 0, 0).as_deref(), Some("EgIQAQ=="));
+        assert_eq!(f(2, 0, 0, 0, 0).as_deref(), Some("EgIQAg=="));
+        assert_eq!(f(1, 0, 0, 2, 0).as_deref(), Some("CAISAhAB"));
+        assert_eq!(f(0, 2, 0, 0, 0).as_deref(), Some("EgIIAg=="));
+        assert_eq!(f(0, 0, 1, 0, 0).as_deref(), Some("EgIYAQ=="));
+        // (what YouTube's own Filters dialog links to now)
+        assert_eq!(f(0, 0, 4, 0, 0).as_deref(), Some("EgIYBA=="));
+        assert_eq!(f(0, 0, 5, 0, 0).as_deref(), Some("EgIYBQ=="));
+        assert_eq!(f(0, 5, 0, 0, 0).as_deref(), Some("EgIIBQ=="));
+        assert_eq!(f(0, 0, 0, 3, 0).as_deref(), Some("CAM="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 26).as_deref(), Some("EgPQAQE="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 23).as_deref(), Some("EgO4AQE="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 9).as_deref(), Some("EgJIAQ=="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 15).as_deref(), Some("EgJ4AQ=="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 8).as_deref(), Some("EgJAAQ=="));
+        assert_eq!(f(0, 0, 0, 0, 1 << 14).as_deref(), Some("EgJwAQ=="));
+        assert_eq!(f(9, 0, 0, 0, 0).as_deref(), Some("EgIQCQ=="));
+        // a field past 15 takes two bytes
+        assert_eq!(f(0, 0, 0, 0, 1 << 25).as_deref(), Some("EgPIAQE="));
+        assert_eq!(base64(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn badges_parse() {
+        let r = serde_json::json!({
+            "videoId": "dQw4w9WgXcQ",
+            "title": { "runs": [{ "text": "x" }] },
+            "ownerBadges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_VERIFIED_ARTIST" } }],
+            "badges": [
+                { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_SIMPLE", "label": "4K" } },
+                { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_SIMPLE", "label": "28 products" } },
+                { "badgeViewModel": { "badgeText": "New" } }
+            ]
+        });
+        let v = video_renderer(&r).unwrap();
+        assert!(v.verified && !v.live);
+        assert_eq!(v.badges, ["4K", "New"]);
+    }
+
+    #[test]
+    fn history_sections_parse() {
+        let v = json!({"contents": [
+            {"itemSectionRenderer": {"header": {"itemSectionHeaderRenderer": {"title": {"runs": [{"text": "Today"}]}}},
+                "contents": [{"videoRenderer": {"videoId": "aaaaaaaaaaa", "title": {"simpleText": "A"}}}, {"videoRenderer": {"videoId": "bbbbbbbbbbb", "title": {"simpleText": "B"}}}]}},
+            {"itemSectionRenderer": {"header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Dec 17"}}},
+                "contents": [{"videoRenderer": {"videoId": "ccccccccccc", "title": {"simpleText": "C"}}}]}},
+            {"itemSectionRenderer": {"contents": [{"videoRenderer": {"videoId": "ddddddddddd", "title": {"simpleText": "D"}}}]}}
+        ]});
+        let mut page = Page::default();
+        collect(&v, &mut page);
+        let s: Vec<&str> = page.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.section.as_str()) } else { None }).collect();
+        assert_eq!(s, ["Today", "Today", "Dec 17", ""]);
+    }
+
+    #[test]
+    fn playlist_row_parse() {
+        let r = json!({"videoId": "abcdefghijk", "title": {"runs": [{"text": "A"}]}, "shortBylineText": {"runs": [{"text": "SimpleFlips"}]},
+            "videoInfo": {"runs": [{"text": "1.2M views"}, {"text": " • "}, {"text": "3 years ago"}]}});
+        let v = video_renderer(&r).unwrap();
+        assert_eq!((v.channel.as_str(), v.views.as_str(), v.published.as_str()), ("SimpleFlips", "1.2M views", "3 years ago"));
+    }
+
+    #[test]
+    fn playlist_header_parse() {
+        let new = json!({"pageHeaderRenderer": {"content": {"pageHeaderViewModel": {"metadata": {"contentMetadataViewModel": {"metadataRows": [
+            {"metadataParts": [{"avatarStack": {"avatarStackViewModel": {"text": {"content": "by Someone"}}}}]},
+            {"metadataParts": [{"text": {"content": "Playlist"}}, {"text": {"content": "Private"}}, {"text": {"content": "232 videos"}}, {"text": {"content": "1,211 views"}}]}
+        ]}}}}}});
+        assert_eq!(playlist_header(&new), ("Someone".to_string(), vec!["Private".to_string(), "232 videos".into(), "1,211 views".into()]));
+        let old = json!({"playlistHeaderRenderer": {
+            "ownerText": {"runs": [{"text": "Someone"}]},
+            "numVideosText": {"runs": [{"text": "13"}, {"text": " videos"}]},
+            "viewCountText": {"simpleText": "No views"},
+            "byline": [{"playlistBylineRenderer": {"text": {"runs": [{"text": "13"}, {"text": " videos"}]}}},
+                       {"playlistBylineRenderer": {"text": {"runs": [{"text": "Last updated on "}, {"text": "Dec 10, 2026"}]}}}]
+        }});
+        assert_eq!(playlist_header(&old), ("Someone".to_string(), vec!["13 videos".to_string(), "No views".into(), "Last updated on Dec 10, 2026".into()]));
+    }
+
+    #[test]
+    fn posts_parse() {
+        let v = serde_json::json!({ "contents": [{ "backstagePostThreadRenderer": { "post": { "backstagePostRenderer": {
+            "postId": "Ugkx1",
+            "authorText": { "runs": [{ "text": "Fireship" }] },
+            "authorEndpoint": { "browseEndpoint": { "browseId": "UCsBjURrPoezykLs9EqgamOA" } },
+            "authorThumbnail": { "thumbnails": [{ "url": "//yt3.example/a=s32" }, { "url": "//yt3.example/a=s76" }] },
+            "contentText": { "runs": [
+                { "text": "Save at " },
+                { "text": "fireship.io/cour...", "navigationEndpoint": { "urlEndpoint": { "url": "https://www.youtube.com/redirect?event=x&q=https%3A%2F%2Ffireship.io%2Fcourses" } } },
+                { "text": " today." }
+            ] },
+            "backstageAttachment": { "pollRenderer": { "choices": [{ "text": { "runs": [{ "text": "Yes" }] } }, { "text": { "runs": [{ "text": "No" }] } }], "totalVotes": { "simpleText": "195K votes" } } },
+            "publishedTimeText": { "runs": [{ "text": "2 years ago" }] },
+            "voteCount": { "simpleText": "1.3K" },
+            "actionButtons": { "commentActionButtonsRenderer": { "replyButton": { "buttonRenderer": { "text": { "simpleText": "81" } } } } }
+        } } } }, { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "next" } } } }] });
+        let mut page = Page::default();
+        collect(&v, &mut page);
+        assert_eq!(page.posts.len(), 1);
+        assert!(page.items.is_empty());
+        assert_eq!(page.cont.as_deref(), Some("next"));
+        let p = &page.posts[0];
+        assert_eq!((p.author.as_str(), p.author_id.as_str(), p.avatar.as_str()), ("Fireship", "UCsBjURrPoezykLs9EqgamOA", "https://yt3.example/a=s76"));
+        assert_eq!(p.text, "Save at https://fireship.io/courses today.");
+        assert_eq!((p.published.as_str(), p.likes.as_str(), p.comments.as_str()), ("2 years ago", "1.3K", "81"));
+        assert_eq!(p.poll, ["Yes", "No"]);
+        assert_eq!(p.votes, "195K votes");
+    }
+
+    #[test]
+    fn bare_counts_are_views() {
+        for c in ["47K", "1.2M", "396", "1,024", "2B"] {
+            assert!(is_count(c), "{c}");
+        }
+        for c in ["", "K", "2d ago", "Playlist", "Toto, a-ha", "1KK", "Rick Astley"] {
+            assert!(!is_count(c), "{c}");
+        }
+        let r = json!({ "contentId": "dQw4w9WgXcQ", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "metadata": { "lockupMetadataViewModel": {
+            "title": { "content": "Song" },
+            "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                { "metadataParts": [{ "text": { "content": "Rick Astley" } }] },
+                { "metadataParts": [{ "text": { "content": "47K" } }, { "text": { "content": "2d ago" } }] } ] } } } } });
+        let Some(Item::Video(v)) = lockup(&r) else { panic!() };
+        assert_eq!((v.channel.as_str(), v.views.as_str(), v.published.as_str()), ("Rick Astley", "47K views", "2d ago"));
+    }
 
     #[test]
     fn files_know_their_video() {
@@ -1437,6 +2004,50 @@ not 3:00 a chapter
 }
 
 #[cfg(test)]
+mod save_tests {
+    #[test]
+    fn save_options_parse() {
+        let v = serde_json::json!({"contents": [{"addToPlaylistRenderer": {"playlists": [
+            {"playlistAddToOptionRenderer": {"playlistId": "WL", "title": {"simpleText": "Watch later"}, "containsSelectedVideos": "NONE", "privacy": "PRIVATE"}},
+            {"playlistAddToOptionRenderer": {"playlistId": "PLx", "title": {"simpleText": "Songs"}, "containsSelectedVideos": "ALL", "privacy": "PUBLIC"}}
+        ]}}]});
+        let o = super::save_options_in(&v);
+        assert_eq!(o.len(), 2);
+        assert_eq!((o[0].id.as_str(), o[0].title.as_str(), o[0].has), ("WL", "Watch later", false));
+        assert_eq!((o[1].id.as_str(), o[1].title.as_str(), o[1].has, o[1].privacy.as_str()), ("PLx", "Songs", true, "PUBLIC"));
+    }
+
+    #[test]
+    fn notifications_parse() {
+        let v = serde_json::json!({"actions": [{"openPopupAction": {"popup": {"multiPageMenuRenderer": {"sections": [{"multiPageMenuNotificationSectionRenderer": {"items": [
+            {"notificationRenderer": {
+                "thumbnail": {"thumbnails": [{"url": "https://yt3.ggpht.com/a=s48"}, {"url": "https://yt3.ggpht.com/a=s88"}]},
+                "videoThumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]},
+                "shortMessage": {"simpleText": "Channel uploaded: A video"},
+                "sentTimeText": {"simpleText": "2 hours ago"},
+                "navigationEndpoint": {"commandMetadata": {"webCommandMetadata": {"url": "/watch?v=abcdefghijk"}}, "watchEndpoint": {"videoId": "abcdefghijk"}},
+                "read": false
+            }},
+            {"notificationRenderer": {
+                "shortMessage": {"runs": [{"text": "Someone replied: "}, {"text": "nice"}]},
+                "sentTimeText": {"simpleText": "1 day ago"},
+                "navigationEndpoint": {"watchEndpoint": {"videoId": "zyxwvutsrqp"}},
+                "read": true
+            }},
+            {"continuationItemRenderer": {}}
+        ]}}]}}}}]});
+        let (list, empty) = super::notifications_in(&v);
+        assert!(empty.is_empty());
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].text.as_str(), list[0].when.as_str(), list[0].url.as_str(), list[0].read), ("Channel uploaded: A video", "2 hours ago", "/watch?v=abcdefghijk", false));
+        assert_eq!(list[0].avatar, "https://yt3.ggpht.com/a=s88");
+        assert_eq!((list[1].text.as_str(), list[1].url.as_str(), list[1].read), ("Someone replied: nice", "/watch?v=zyxwvutsrqp", true));
+        let none = serde_json::json!({"sections": [{"backgroundPromoRenderer": {"title": {"simpleText": "Your notifications live here"}, "bodyText": {"simpleText": "Subscribe to get notified."}}}]});
+        assert_eq!(super::notifications_in(&none), (vec![], "Your notifications live here\nSubscribe to get notified.".to_string()));
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     /// Signed in (with a saved sign-in), a stale one is renewed from the browser and the home
     /// feed comes back. Hits YouTube and reads the browser's cookies.
@@ -1467,6 +2078,127 @@ mod live_tests {
             eprintln!("{n}: {} new", ids.len() - before);
         }
         assert!(ids.len() > 60, "only {}", ids.len());
+    }
+
+    /// Probe: dumps the notification answers to NOTIF_DUMP (a folder). Signed in.
+    #[test]
+    #[ignore]
+    fn notifications_probe() {
+        crate::auth::load();
+        assert!(crate::auth::signed_in(), "no saved sign-in");
+        let dir = std::env::var("NOTIF_DUMP").unwrap();
+        let c = super::post("notification/get_unseen_count", serde_json::json!({})).unwrap();
+        std::fs::write(format!("{dir}/unseen.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
+        let m = super::post("notification/get_notification_menu", serde_json::json!({ "notificationsMenuRequestType": "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX" })).unwrap();
+        std::fs::write(format!("{dir}/menu.json"), serde_json::to_string_pretty(&m).unwrap()).unwrap();
+        let a = super::post("playlist/get_add_to_playlist", serde_json::json!({ "videoIds": ["dQw4w9WgXcQ"], "excludeWatchLater": false })).unwrap();
+        std::fs::write(format!("{dir}/add.json"), serde_json::to_string_pretty(&a).unwrap()).unwrap();
+    }
+
+    /// Probe: dumps the signed-in home and a watch page's /next to NOTIF_DUMP.
+    #[test]
+    #[ignore]
+    fn chips_probe() {
+        crate::auth::load();
+        let dir = std::env::var("NOTIF_DUMP").unwrap();
+        let h = super::post("browse", serde_json::json!({ "browseId": "FEwhat_to_watch" })).unwrap();
+        std::fs::write(format!("{dir}/home.json"), serde_json::to_string_pretty(&h).unwrap()).unwrap();
+        let n = super::post("next", serde_json::json!({ "videoId": "dQw4w9WgXcQ" })).unwrap();
+        std::fs::write(format!("{dir}/next.json"), serde_json::to_string_pretty(&n).unwrap()).unwrap();
+        let ch = super::post("browse", serde_json::json!({ "browseId": "UCsBjURrPoezykLs9EqgamOA" })).unwrap();
+        std::fs::write(format!("{dir}/channel.json"), serde_json::to_string_pretty(&ch).unwrap()).unwrap();
+        // comments of a video with a pinned one
+        let w = super::watch(&std::env::var("VID").unwrap_or("5C_HPTJg5ek".into()), None).unwrap();
+        let c = super::post("next", serde_json::json!({ "continuation": w.comments_cont.unwrap() })).unwrap();
+        std::fs::write(format!("{dir}/comments.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
+    }
+
+    /// A search within a channel finds its videos. Hits YouTube.
+    #[test]
+    #[ignore]
+    fn channel_search_live() {
+        let c = super::channel_search("UCBJycsmduvYEL83R_U4JriQ", "iphone").unwrap();
+        let vids: Vec<&super::Video> = c.videos.items.iter().filter_map(|i| if let super::Item::Video(v) = i { Some(v) } else { None }).collect();
+        eprintln!("{} ({}): {} videos, cont {}, first {:?}", c.info.name, c.info.subs, vids.len(), c.videos.cont.is_some(), vids.iter().take(3).map(|v| (&v.title, &v.channel)).collect::<Vec<_>>());
+        assert!(vids.len() > 5);
+        assert!(vids.iter().all(|v| v.channel_id == "UCBJycsmduvYEL83R_U4JriQ"));
+        if let Some(t) = &c.videos.cont {
+            let more = super::more("browse", t).unwrap();
+            eprintln!("more: {} items", more.items.len());
+        }
+    }
+
+    /// Search filters change what YouTube sends; the related chips and a channel's banner
+    /// and links come through. Hits YouTube.
+    #[test]
+    #[ignore]
+    fn about_live() {
+        let ch = super::channel("UCsBjURrPoezykLs9EqgamOA", super::ChannelTab::Videos).unwrap();
+        assert!(!ch.about.is_empty(), "no About token");
+        let a = super::channel_about(&ch.about).unwrap();
+        eprintln!("{a:?}");
+        assert!(a.links.len() >= 2 && a.links.iter().all(|l| l.2.starts_with("http")));
+        assert!(a.joined.starts_with("Joined") && a.views.ends_with("views"));
+    }
+
+    #[test]
+    #[ignore]
+    fn filters_live() {
+        use super::{Item, SearchFilter};
+        let kinds = |p: &super::Page| p.items.iter().map(|i| match i { Item::Video(v) if v.short => 'S', Item::Video(v) if v.live => 'L', Item::Video(_) => 'V', Item::Channel(_) => 'C', Item::Playlist(_) => 'P' }).collect::<String>();
+        let q = "lofi";
+        let all = super::search(q, SearchFilter::default()).unwrap();
+        eprintln!("all: {}", kinds(&all));
+        let ch = super::search(q, SearchFilter { kind: 2, ..Default::default() }).unwrap();
+        eprintln!("channels: {}", kinds(&ch));
+        assert!(ch.items.len() > 3 && ch.items.iter().all(|i| matches!(i, Item::Channel(_))));
+        let pl = super::search(q, SearchFilter { kind: 3, ..Default::default() }).unwrap();
+        eprintln!("playlists: {}", kinds(&pl));
+        assert!(pl.items.len() > 3 && pl.items.iter().all(|i| matches!(i, Item::Playlist(_))));
+        let live = super::search(q, SearchFilter { features: 1 << 8, ..Default::default() }).unwrap();
+        eprintln!("live: {}", kinds(&live));
+        assert!(live.items.iter().filter(|i| matches!(i, Item::Video(v) if v.live)).count() > 3);
+        let shorts = super::search(q, SearchFilter { kind: 9, ..Default::default() }).unwrap();
+        eprintln!("shorts: {}", kinds(&shorts));
+        assert!(shorts.items.iter().filter(|i| matches!(i, Item::Video(v) if v.short)).count() > 3);
+        let today = super::search(q, SearchFilter { upload: 2, ..Default::default() }).unwrap();
+        let when: Vec<&str> = today.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.published.as_str()) } else { None }).take(6).collect();
+        eprintln!("today: {when:?}");
+        assert!(!when.is_empty() && when.iter().filter(|w| !w.is_empty()).all(|w| w.contains("minute") || w.contains("hour") || w.contains("second") || w.contains("1 day")));
+        // YouTube's chips, and one of them picked
+        eprintln!("search chips: {:?}", all.chips.iter().map(|c| (&c.label, c.token.is_some())).collect::<Vec<_>>());
+        assert!(all.chips.len() > 3 && all.chips[0].token.is_none());
+        let c = all.chips.iter().find(|c| c.label == "Recently uploaded").unwrap();
+        let recent = super::more("search", c.token.as_deref().unwrap()).unwrap();
+        let when: Vec<&str> = recent.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.published.as_str()) } else { None }).take(6).collect();
+        eprintln!("recently uploaded: {} items {when:?}, cont {}", recent.items.len(), recent.cont.is_some());
+        assert!(recent.items.len() > 5);
+        let long = super::search(q, SearchFilter { kind: 1, duration: 2, ..Default::default() }).unwrap();
+        let durs: Vec<&str> = long.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.duration.as_str()) } else { None }).take(6).collect();
+        eprintln!("over 20 min: {durs:?}");
+        assert!(durs.iter().filter(|d| !d.is_empty()).all(|d| d.matches(':').count() == 2 || d.split(':').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m >= 20)));
+        // related chips: picking one loads a different list
+        let w = super::watch("dQw4w9WgXcQ", None).unwrap();
+        // (YouTube sends these only when you're signed in)
+        eprintln!("related chips: {:?}", w.related.chips.iter().map(|c| (&c.label, c.token.is_some())).collect::<Vec<_>>());
+        if let Some(c) = w.related.chips.iter().find(|c| c.token.is_some()) {
+            let more = super::more("next", c.token.as_deref().unwrap()).unwrap();
+            let first = |p: &super::Page| p.items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).take(5).collect::<Vec<_>>();
+            eprintln!("chip {:?}: {} items, first {:?} vs {:?}", c.label, more.items.len(), first(&more), first(&w.related));
+            assert!(more.items.len() > 5 && first(&more) != first(&w.related));
+        }
+        // its posts, and the next ones
+        let posts = super::channel("UCsBjURrPoezykLs9EqgamOA", super::ChannelTab::Posts).unwrap();
+        let p = &posts.videos.posts;
+        eprintln!("posts: {}, {} with pictures, {} polls, {} videos, first {:?}", p.len(), p.iter().filter(|p| !p.images.is_empty()).count(), p.iter().filter(|p| !p.poll.is_empty()).count(), p.iter().filter(|p| p.video.is_some()).count(), p.first().map(|p| (&p.published, &p.likes, &p.comments)));
+        assert!(p.len() > 3 && p.iter().all(|p| !p.author.is_empty() && !p.published.is_empty()));
+        let more = super::more("browse", posts.videos.cont.as_deref().unwrap()).unwrap();
+        eprintln!("more posts: {}", more.posts.len());
+        assert!(!more.posts.is_empty());
+        // a channel's banner and links
+        let ch = super::channel("UCsBjURrPoezykLs9EqgamOA", super::ChannelTab::Videos).unwrap();
+        eprintln!("banner {:?}, links {:?}", ch.banner, ch.links);
+        assert!(ch.banner.starts_with("https://") && ch.links.is_some());
     }
 
     /// A long playlist pages past its first 100 videos. Hits YouTube.

@@ -122,6 +122,17 @@ impl Cancel {
     }
 }
 
+/// How far a whole download is (0–100) from how far its current stream is: an MP4 comes as a
+/// video stream, then an audio one about a tenth its size, so the bar doesn't go back to 0
+/// for the audio.
+fn overall(fmt: Format, pct: f32, vcodec: &str, acodec: &str) -> f32 {
+    match fmt {
+        Format::Mp4 if acodec == "none" => pct * 0.9,
+        Format::Mp4 if vcodec == "none" => 90.0 + pct * 0.1,
+        _ => pct,
+    }
+}
+
 /// A file yt-dlp leaves behind when it's stopped halfway: "Title [id].f137.mp4.part"…, never
 /// a finished "Title [id].mp4".
 fn is_leftover(name: &str, id: &str) -> bool {
@@ -130,9 +141,31 @@ fn is_leftover(name: &str, id: &str) -> bool {
     stream || rest.ends_with(".part") || rest.ends_with(".ytdl") || rest.contains(".part-Frag") || rest.starts_with("temp.")
 }
 
-fn remove_leftovers(dir: &Path, id: &str) {
+/// What a stopped download leaves: yt-dlp's part files, and for an MP3 stopped while
+/// converting, the audio it was converting and the half-written MP3 (only ones written since
+/// `since`: an earlier finished download of the same video stays).
+/// yt-dlp's last error, as a person would say it.
+fn download_error(msg: &str, dir: &Path) -> String {
+    let msg = msg.trim().trim_start_matches("ERROR: ");
+    // "[youtube] <id>: Private video" → "Private video"
+    let msg = msg.strip_prefix("[youtube] ").map_or(msg, |r| r.split_once(": ").map_or(r, |(_, why)| why));
+    if msg.starts_with("Unable to create directory") || ["[Errno 13]", "[WinError 5]", "[Errno 28]", "No space left"].iter().any(|e| msg.contains(e)) {
+        // "Unable to create directory: [WinError 3] The system cannot find the path specified: 'Z:\\'"
+        let why = msg.split_once("] ").map_or(msg, |(_, w)| w);
+        let why = why.split(": '").next().unwrap_or(why).trim_end_matches('.');
+        return format!("Couldn't save to {}: {why}.", dir.display());
+    }
+    msg.to_string()
+}
+
+fn remove_leftovers(dir: &Path, id: &str, fmt: Format, since: std::time::SystemTime) {
+    let tag = format!("[{id}].");
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_name().to_str().is_some_and(|n| is_leftover(n, id)) {
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+        let converting = fmt == Format::Mp3
+            && name.rsplit_once(&tag).is_some_and(|(_, ext)| matches!(ext, "mp3" | "webm" | "m4a" | "opus" | "ogg"))
+            && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= since);
+        if is_leftover(&name, id) || converting {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -150,6 +183,7 @@ pub enum DlEvent {
 #[allow(clippy::too_many_arguments)]
 pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, cancel: Cancel, tx: Sender<DlEvent>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
+        let since = std::time::SystemTime::now();
         let send = |e: DlEvent| {
             let _ = tx.send(e);
             wake();
@@ -178,8 +212,12 @@ pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, ca
             "never",
             "--encoding",
             "utf-8",
+            // (which stream: an MP4 comes as video, then audio; and the steps after, which
+            // --print's quiet mode doesn't otherwise show)
             "--progress-template",
-            "download:PROGRESS %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+            "download:PROGRESS %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s",
+            "--progress-template",
+            "postprocess:POSTPROCESS %(progress.postprocessor)s",
             "--print",
             "after_move:FILE %(filepath)s",
             "-P",
@@ -211,18 +249,27 @@ pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, ca
         if let Some(out) = child.stdout.take() {
             use std::io::BufRead;
             let mut last_pct = -1.0;
+            let mut converting = false;
             for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                 let line = line.trim();
                 if let Some(p) = line.strip_prefix("PROGRESS") {
-                    let mut parts = p.split('|').map(str::trim);
-                    let pct = parts.next().unwrap_or("").trim_end_matches('%').trim().parse::<f32>().unwrap_or(0.0);
+                    let parts: Vec<&str> = p.split('|').map(str::trim).collect();
+                    let pct = parts.first().unwrap_or(&"").trim_end_matches('%').trim().parse::<f32>().unwrap_or(0.0);
+                    let pct = overall(fmt, pct, parts.get(3).copied().unwrap_or(""), parts.get(4).copied().unwrap_or(""));
                     if (pct - last_pct).abs() >= 0.5 {
                         last_pct = pct;
-                        let known = |s: Option<&str>| s.filter(|s| !s.is_empty() && !s.contains("Unknown") && !s.contains("NA")).map(str::to_string);
-                        let (speed, eta) = (known(parts.next()).map(|s| s.replace("iB/s", "B/s").replace("MB", " MB").replace("KB", " KB").replace("GB", " GB")), known(parts.next()).map(|t| format!("{} left", t.strip_prefix("00:").map(|s| format!("0:{s}")).unwrap_or(t))));
+                        let known = |s: Option<&&str>| s.filter(|s| !s.is_empty() && !s.contains("Unknown") && !s.contains("NA")).map(|s| s.to_string());
+                        let (speed, eta) = (known(parts.get(1)).map(|s| s.replace("iB/s", "B/s").replace("MB", " MB").replace("KB", " KB").replace("GB", " GB")), known(parts.get(2)).map(|t| format!("{} left", t.strip_prefix("00:").map(|s| format!("0:{s}")).unwrap_or(t))));
                         send(DlEvent::Progress(job, pct / 100.0, [speed, eta].into_iter().flatten().collect::<Vec<_>>().join(" • ")));
                     }
-                } else if line.starts_with("[ExtractAudio]") || line.starts_with("[Merger]") {
+                    // all of it here: ffmpeg joins the streams or makes the MP3 next (yt-dlp
+                    // doesn't report turning audio into an MP3)
+                    if pct >= 100.0 && !converting {
+                        converting = true;
+                        send(DlEvent::Converting(job));
+                    }
+                } else if !converting && (line.strip_prefix("POSTPROCESS ").is_some_and(|pp| matches!(pp.trim(), "Merger" | "ExtractAudio" | "Metadata")) || line.starts_with("[ExtractAudio]") || line.starts_with("[Merger]")) {
+                    converting = true;
                     send(DlEvent::Converting(job));
                 } else if let Some(f) = line.strip_prefix("FILE ") {
                     file = Some(PathBuf::from(f.trim()));
@@ -233,14 +280,14 @@ pub fn download(job: u64, id: String, url: String, fmt: Format, dir: PathBuf, ca
         let status = child.wait();
         let errors = errs.join().unwrap_or_default();
         if cancel.asked() && file.is_none() {
-            remove_leftovers(&dir, &id);
+            remove_leftovers(&dir, &id, fmt, since);
             return;
         }
         match (status, file) {
             (Ok(s), Some(f)) if s.success() => send(DlEvent::Done(job, f)),
             _ => {
                 let msg = errors.last().cloned().unwrap_or_else(|| "yt-dlp failed".into());
-                send(DlEvent::Failed(job, msg.replace("ERROR: ", "")))
+                send(DlEvent::Failed(job, download_error(&msg, &dir)))
             }
         }
     });
@@ -294,6 +341,46 @@ pub fn subscriptions_from_browser(browser: &str) -> Result<Vec<(String, String)>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_errors_read_plainly() {
+        use super::download_error;
+        let dir = std::path::Path::new("Z:/nope");
+        assert_eq!(download_error("ERROR: Unable to create directory: [WinError 3] The system cannot find the path specified: 'Z:\\\\'", dir), "Couldn't save to Z:/nope: The system cannot find the path specified.");
+        assert_eq!(download_error("ERROR: [youtube] jfKfPfyJRdk: This live stream recording is not available.", dir), "This live stream recording is not available.");
+        assert_eq!(download_error("yt-dlp failed", dir), "yt-dlp failed");
+    }
+
+    #[test]
+    fn download_progress_spans_both_streams() {
+        use super::{overall, Format};
+        assert_eq!(overall(Format::Mp4, 50.0, "avc1.640028", "none"), 45.0);
+        assert_eq!(overall(Format::Mp4, 100.0, "avc1.640028", "none"), 90.0);
+        assert_eq!(overall(Format::Mp4, 50.0, "none", "mp4a.40.2"), 95.0);
+        // one file with both, and audio for an MP3: as it comes
+        assert_eq!(overall(Format::Mp4, 50.0, "avc1.42001E", "mp4a.40.2"), 50.0);
+        assert_eq!(overall(Format::Mp3, 50.0, "none", "opus"), 50.0);
+    }
+
+    #[test]
+    fn stopped_mp3_cleans_up_only_its_own_files() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("youtube-rs-leftovers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("T [abc].mp3");
+        std::fs::write(&old, b"finished last week").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let since = SystemTime::now() - Duration::from_secs(1);
+        for n in ["T [abc].webm", "T [abc].f251.webm.part", "T [abc].mp4", "U [xyz].webm"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        super::remove_leftovers(&dir, "abc", super::Format::Mp3, since);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["T [abc].mp3", "T [abc].mp4", "U [xyz].webm"]);
+    }
+
     #[test]
     fn only_leftovers_are_removed() {
         let left = |n| super::is_leftover(n, "aqz-KE-bpKQ");
