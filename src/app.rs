@@ -154,6 +154,11 @@ impl AccountFeed {
         self.fails >= 5 || self.dry >= MAX_DRY
     }
 
+    /// What to say when recommendations stop.
+    fn end_note(&self) -> &'static str {
+        if self.fails > 0 { "Couldn't load more videos. Scroll up and back down to try again." } else { "No more new videos right now." }
+    }
+
     /// Scrolled away from the end: coming back to it tries again.
     pub fn left_the_end(&mut self) {
         if self.gave_up() {
@@ -1218,7 +1223,11 @@ impl App {
             }
         }
         let next = if more {
-            let Some(n) = f.next_page(kind) else { return };
+            let Some(n) = f.next_page(kind) else {
+                let note = f.end_note();
+                self.toast(note);
+                return;
+            };
             Some(n)
         } else {
             None
@@ -2101,7 +2110,8 @@ impl App {
                     f.more_loading = false;
                     f.add_more(kind, r, fresh);
                     if kind == FEED_RECS && f.gave_up() {
-                        self.toast("Couldn't load more videos. Scroll up and back down to try again.");
+                        let note = f.end_note();
+                        self.toast(note);
                     }
                     return;
                 }
@@ -2790,18 +2800,21 @@ mod feed_tests {
         assert_eq!(f.next_page(FEED_RECS), Some(More::Related("c".into())));
         assert_eq!(f.next_page(FEED_RECS), None);
         assert!(!f.has_more(FEED_RECS));
+        assert!(f.end_note().starts_with("No more"));
     }
 
     #[test]
     fn recommendations_stop_when_nothing_new_comes() {
         for r in [Ok(page(&["a"], Some("more"))), Err("network".to_string())] {
             let mut f = feed(Some("t"));
+            let note = if r.is_ok() { "No more" } else { "Couldn't" };
             let mut n = 0;
             while f.has_more(FEED_RECS) {
                 n += 1;
                 assert!(n < 20, "never stops");
                 f.add_more(FEED_RECS, r.clone(), false);
             }
+            assert!(f.end_note().starts_with(note));
             f.left_the_end();
             assert!(f.has_more(FEED_RECS) && f.retry_at.is_none());
         }
