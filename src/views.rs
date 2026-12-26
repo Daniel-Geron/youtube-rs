@@ -460,7 +460,7 @@ impl App {
                     ui.label(egui::RichText::new(format!("Couldn't load your notifications: {e}")).color(p.dim));
                 }
                 Some(Ok((items, _))) if !items.is_empty() => {
-                    egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    panel_list(ui).show(ui, |ui| {
                         for n in items {
                             let w = ui.available_width();
                             let thumb_w = if n.thumb.is_empty() { 0.0 } else { 86.0 };
@@ -3459,6 +3459,17 @@ mod schedule_tests {
     }
 }
 
+/// The scrolling list of a drop-down panel, below what's in the panel already: with it the
+/// panel takes up to 70% of the window's height, and 800 points at most.
+fn panel_list(ui: &Ui) -> egui::ScrollArea {
+    let panel = (ui.ctx().content_rect().height() * 0.7).min(800.0);
+    let used = ui.cursor().top() - ui.min_rect().top() + ui.spacing().menu_margin.sum().y;
+    let room = (panel - used).max(64.0);
+    // (as tall as it needs to be: a panel only has room for what it showed the last frame, so a
+    // list that comes after a spinner would stay as short as that)
+    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room)
+}
+
 fn videos_empty_hint(app: &App) -> bool {
     app.feed.videos.is_empty() && app.feed_progress.is_some()
 }
@@ -3796,4 +3807,50 @@ pub fn spinner(ui: &Ui, c: egui::Pos2, p: theme::Pal) {
         ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 9.0, 2.2, Color32::from_rgba_unmultiplied(p.dim.r(), p.dim.g(), p.dim.b(), alpha));
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    /// The height of a drop-down panel whose list of `rows` came after a spinner, in a window
+    /// `window_h` tall.
+    fn panel_height(window_h: f32, rows: usize) -> f32 {
+        let ctx = egui::Context::default();
+        let mut h = 0.0;
+        for frame in 0..40 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1360.0, window_h))), time: Some(frame as f64 * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let bell = ui.put(Rect::from_min_size(pos2(1100.0, 10.0), vec2(38.0, 38.0)), egui::Button::new("bell"));
+                let shown = egui::Popup::menu(&bell).open(true).show(|ui| {
+                    ui.set_width(420.0);
+                    ui.label("Notifications");
+                    ui.separator();
+                    if frame < 10 {
+                        ui.spinner();
+                        return;
+                    }
+                    panel_list(ui).show(ui, |ui| {
+                        for _ in 0..rows {
+                            ui.allocate_exact_size(vec2(400.0, 60.0), Sense::click());
+                        }
+                    });
+                });
+                h = shown.map_or(0.0, |s| s.response.rect.height());
+            });
+            out.textures_delta.clear();
+        }
+        h
+    }
+
+    #[test]
+    fn a_long_list_takes_most_of_the_window() {
+        for (window, want) in [(500.0, 350.0), (900.0, 630.0), (1100.0, 770.0), (2000.0, 800.0)] {
+            let h = panel_height(window, 50);
+            assert!((h - want).abs() <= 3.0, "{h} in a window of {window}, not {want}");
+        }
+        // a short one only what it needs
+        let h = panel_height(1100.0, 2);
+        assert!((120.0..240.0).contains(&h), "{h}");
+    }
 }
