@@ -140,6 +140,8 @@ pub struct AccountFeed {
     pub loaded_at: Option<Instant>,
     /// last frame it was on screen
     pub shown_at: Option<Instant>,
+    /// back from a video, or with Back: shown as it was left, however old
+    keep: bool,
     /// loading more failed this many times in a row
     fails: u32,
     /// this many pages in a row had nothing new to show
@@ -161,9 +163,10 @@ pub struct AccountFeed {
 impl AccountFeed {
     /// Call when the feed is drawn. True when it should be (re)loaded: never loaded yet, or
     /// over five minutes old when you come back to it (not while you're looking at it, so
-    /// the grid doesn't shift under you).
+    /// the grid doesn't shift under you, nor after `keep_place`).
     pub fn needs_load(&mut self) -> bool {
-        let returning = self.shown_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        let keep = std::mem::take(&mut self.keep) && !self.page.items.is_empty();
+        let returning = !keep && self.shown_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
         self.shown_at = Some(Instant::now());
         if self.loading {
             return false;
@@ -172,6 +175,18 @@ impl AccountFeed {
             None => self.error.is_none(),
             Some(t) => returning && t.elapsed() > Duration::from_secs(5 * 60),
         }
+    }
+
+    /// Going back to the feed: the next time it's drawn it's not reloaded for its age, so the
+    /// videos, and where you were in them, are as you left them.
+    fn keep_place(&mut self) {
+        self.keep = true;
+    }
+
+    /// What a (re)load asks for: the picked topic chip's list. None: the feed itself, which is
+    /// what the first chip stands for, whatever YouTube gave it.
+    fn first_page(&self) -> Option<More> {
+        self.chips.get(self.chip).filter(|_| self.chip > 0).and_then(|c| c.token.clone()).map(More::Token)
     }
 
     /// Whether scrolling to the end loads more. The recommendations don't end (see
@@ -1038,6 +1053,9 @@ impl App {
             return;
         }
         let old = std::mem::replace(&mut self.page, page);
+        if matches!(old, Page::Watch) {
+            self.keep_home();
+        }
         // re-opening the same simple page doesn't stack up history
         let simple = matches!(old, Page::Home | Page::WatchLater | Page::Subscriptions | Page::Downloads | Page::Settings | Page::History(_) | Page::Playlists);
         if !(simple && old.same_kind(&self.page)) {
@@ -1051,6 +1069,15 @@ impl App {
             self.leave_watch();
         }
         self.sync_search_text();
+    }
+
+    /// Back on Home from a video or with Back/Forward: its feed is as you left it.
+    fn keep_home(&mut self) {
+        if matches!(self.page, Page::Home) {
+            if let Some(f) = self.feeds.get_mut(self.home_tab) {
+                f.keep_place();
+            }
+        }
     }
 
     /// The search box shows the query of the search page on screen, and is empty elsewhere
@@ -1073,6 +1100,7 @@ impl App {
         let Some(mut p) = self.back.pop() else {
             if !matches!(self.page, Page::Home) {
                 self.page = Page::Home;
+                self.keep_home();
                 self.leave_watch();
             }
             return;
@@ -1088,6 +1116,7 @@ impl App {
             _ => {}
         }
         let left = std::mem::replace(&mut self.page, p);
+        self.keep_home();
         self.forward.push(left);
         if self.forward.len() > 40 {
             self.forward.remove(0);
@@ -1108,6 +1137,7 @@ impl App {
             _ => {}
         }
         let left = std::mem::replace(&mut self.page, p);
+        self.keep_home();
         self.back.push(left);
         if !matches!(self.page, Page::Watch) {
             self.leave_watch();
@@ -1531,8 +1561,7 @@ impl App {
             };
             Some(n)
         } else {
-            // a topic chip: its own list
-            f.chips.get(f.chip).and_then(|c| c.token.clone()).map(More::Token)
+            f.first_page()
         };
         if more {
             f.more_loading = true;
@@ -3284,6 +3313,43 @@ mod feed_tests {
 
     fn feed(cont: Option<&str>) -> AccountFeed {
         AccountFeed { page: page(&["a", "b"], cont), loaded_at: Some(Instant::now()), ..Default::default() }
+    }
+
+    #[test]
+    fn reloading_all_never_follows_a_chip() {
+        let chip = |label: &str, token: Option<&str>| yt::Chip { label: label.into(), token: token.map(str::to_string) };
+        let mut f = feed(None);
+        assert_eq!(f.first_page(), None);
+        f.chips = vec![chip("All", None), chip("Gaming", Some("g"))];
+        assert_eq!(f.first_page(), None);
+        f.chip = 1;
+        assert_eq!(f.first_page(), Some(More::Token("g".into())));
+        // even when the first one has a list of its own
+        f.chips[0].token = Some("other".into());
+        f.chip = 0;
+        assert_eq!(f.first_page(), None);
+    }
+
+    #[test]
+    fn going_back_keeps_an_old_feed() {
+        let Some(old) = Instant::now().checked_sub(Duration::from_secs(20 * 60)) else { return };
+        let left = |items: &[&str]| AccountFeed { page: page(items, Some("t")), loaded_at: Some(old), shown_at: Some(old), ..Default::default() };
+        // opened anew it's reloaded, gone back to it isn't, then or while it's on screen
+        assert!(left(&["a"]).needs_load());
+        let mut f = left(&["a"]);
+        f.keep_place();
+        assert!(!f.needs_load() && !f.needs_load());
+        assert_eq!((f.page.items.len(), f.page.cont.as_deref()), (1, Some("t")));
+        // that once only
+        f.shown_at = Some(old);
+        assert!(f.needs_load());
+        // nothing to keep, or never loaded (last session's list): loaded
+        let mut f = left(&[]);
+        f.keep_place();
+        assert!(f.needs_load());
+        let mut f = AccountFeed { loaded_at: None, ..left(&["a"]) };
+        f.keep_place();
+        assert!(f.needs_load());
     }
 
     #[test]

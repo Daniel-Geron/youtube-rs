@@ -287,18 +287,21 @@ pub struct Chip {
 }
 
 /// The chips in a chip bar (`feedFilterChipBarRenderer`, `relatedChipCloudRenderer`, a
-/// search's `chipCloudRenderer`).
+/// search's `chipCloudRenderer`), the selected one first: that's the list as it came ("All"),
+/// and YouTube may put others before it.
 fn chips_in(bar: &Value) -> Vec<Chip> {
     let mut found = vec![];
     find_all(bar, "chipCloudChipRenderer", &mut found);
+    found.sort_by_key(|c| c.get("isSelected").and_then(Value::as_bool) != Some(true));
     found
         .into_iter()
         .filter_map(|c| {
             let label = c.get("text").map(text).unwrap_or_default();
             let token = c.pointer("/navigationEndpoint/continuationCommand/token").and_then(Value::as_str).map(str::to_string);
             let selected = c.get("isSelected").and_then(Value::as_bool).unwrap_or(false);
-            // ("Custom feed" asks for a topic in a dialog of its own)
-            (!label.is_empty() && (token.is_some() || selected) && label != "Custom feed").then(|| Chip { label, token: if selected { None } else { token } })
+            // ("Custom feed" asks for a topic in a dialog of its own; its list has no videos)
+            let custom = matches!(label.as_str(), "Custom feed" | "Your custom feed");
+            (!label.is_empty() && (token.is_some() || selected) && !custom).then(|| Chip { label, token: if selected { None } else { token } })
         })
         .collect()
 }
@@ -1794,6 +1797,18 @@ mod tests {
         // the end of the list
         let end = json!({"playlistVideoListRenderer": {"contents": [{"playlistVideoRenderer": {"videoId": "aaaaaaaaaaa"}}]}});
         assert_eq!(list_cont(&end), None);
+    }
+
+    /// Home's chips as YouTube sends them to some accounts: "All" isn't the first.
+    #[test]
+    fn the_selected_chip_comes_first() {
+        let chip = |label: &str, token: &str| json!({"chipCloudChipRenderer": {"text": {"simpleText": label}, "navigationEndpoint": {"continuationCommand": {"token": token}}}});
+        let all = json!({"chipCloudChipRenderer": {"text": {"simpleText": "All"}, "isSelected": true}});
+        let labels = |bar: Value| chips_in(&bar).into_iter().map(|c| (c.label, c.token)).collect::<Vec<_>>();
+        let want = vec![("All".to_string(), None), ("Gaming".to_string(), Some("g".to_string())), ("Music".to_string(), Some("m".to_string()))];
+        assert_eq!(labels(json!({"contents": [chip("Your custom feed", "c"), all, chip("Gaming", "g"), chip("Music", "m")]})), want);
+        // any other chip before it, too
+        assert_eq!(labels(json!({"contents": [chip("Gaming", "g"), all, chip("Music", "m")]})), want);
     }
 
     #[test]
