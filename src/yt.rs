@@ -672,15 +672,14 @@ fn lockup(r: &Value) -> Option<Item> {
                 v.progress = find(img, "thumbnailOverlayProgressBarViewModel").and_then(|o| o.get("startPercent")).and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
             }
             for p in parts {
-                let l = p.to_lowercase();
-                if l.contains("view") || l.contains("watching") {
+                if is_views(&p) {
                     v.views = p;
                 } else if is_count(&p) && !v.channel.is_empty() {
                     // (the related videos now say just "47K")
                     v.views = format!("{p} views");
-                } else if l.contains("ago") || l.starts_with("streamed") || l.starts_with("premiere") || l.starts_with("scheduled") {
+                } else if is_date(&p) {
                     v.published = p;
-                } else if v.channel.is_empty() && !l.contains("playlist") {
+                } else if v.channel.is_empty() && p != "Playlist" {
                     v.channel = p;
                 }
             }
@@ -695,7 +694,7 @@ fn lockup(r: &Value) -> Option<Item> {
         }
         "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM" => {
             let thumb = r.get("contentImage").and_then(|c| find(c, "image")).map(|i| last_thumb(Some(i))).unwrap_or_default();
-            let channel = parts.iter().find(|p| !p.to_lowercase().contains("view") && !p.contains("ago") && p.as_str() != "Playlist").cloned().unwrap_or_default();
+            let channel = parts.iter().find(|p| !is_views(p) && !is_date(p) && !["Playlist", "View full playlist"].contains(&p.as_str())).cloned().unwrap_or_default();
             Some(Item::Playlist(PlaylistItem { mix: id.starts_with("RD"), id, title, channel, thumb, count: badge }))
         }
         _ => None,
@@ -706,6 +705,20 @@ fn lockup(r: &Value) -> Option<Item> {
 fn is_count(p: &str) -> bool {
     let n = p.trim_end_matches(['K', 'M', 'B']);
     !n.is_empty() && n.len() + 1 >= p.len() && n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
+/// "12K views", "No views" or "1.4K watching"; not a channel like "Regular Car Reviews".
+fn is_views(p: &str) -> bool {
+    let mut words = p.split_whitespace();
+    let count = words.next().is_some_and(|n| is_count(n) || n.eq_ignore_ascii_case("no"));
+    count && words.next().is_some_and(|w| ["view", "views", "watching"].contains(&w.to_lowercase().as_str()))
+}
+
+/// "4 hours ago", "2d ago", "Streamed 3 days ago" or "Premieres 1/2/27, 5:00 PM"; not a
+/// channel like "Chicago Bulls" or "Premiere Gal".
+fn is_date(p: &str) -> bool {
+    let l = p.to_lowercase();
+    l.contains(|c: char| c.is_ascii_digit()) && (l.ends_with(" ago") || ["streamed", "premiere", "scheduled"].iter().any(|w| l.starts_with(w)))
 }
 
 /// The "Not interested" and "Don't recommend channel" tokens from a video's menu.
@@ -1939,6 +1952,36 @@ mod tests {
                 { "metadataParts": [{ "text": { "content": "47K" } }, { "text": { "content": "2d ago" } }] } ] } } } } });
         let Some(Item::Video(v)) = lockup(&r) else { panic!() };
         assert_eq!((v.channel.as_str(), v.views.as_str(), v.published.as_str()), ("Rick Astley", "47K views", "2d ago"));
+    }
+
+    #[test]
+    fn channel_names_arent_views_or_dates() {
+        let item = |kind: &str, id: &str, rows: &[&[&str]]| {
+            let rows: Vec<Value> = rows.iter().map(|r| json!({ "metadataParts": r.iter().map(|t| json!({ "text": { "content": t } })).collect::<Vec<_>>() })).collect();
+            lockup(&json!({ "contentId": id, "contentType": format!("LOCKUP_CONTENT_TYPE_{kind}"), "metadata": { "lockupMetadataViewModel": {
+                "title": { "content": "Title" },
+                "metadata": { "contentMetadataViewModel": { "metadataRows": rows } } } } }))
+        };
+        let video = |rows: &[&[&str]]| {
+            let Some(Item::Video(v)) = item("VIDEO", "dQw4w9WgXcQ", rows) else { panic!() };
+            (v.channel, v.views, v.published)
+        };
+        let owner = |rows: &[&[&str]]| {
+            let Some(Item::Playlist(p)) = item("PLAYLIST", "PLabc", rows) else { panic!() };
+            p.channel
+        };
+        let is = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        for c in ["Regular Car Reviews", "The View", "Imagine Dragons", "Chicago Bulls", "Watching Paint Dry", "Premiere Gal", "Playlist Kings", "Fireship"] {
+            assert_eq!(video(&[&[c], &["12K views", "4 hours ago"]]), is(c, "12K views", "4 hours ago"));
+            assert_eq!(video(&[&[c], &["81K", "2d ago"], &[]]), is(c, "81K views", "2d ago"));
+            assert_eq!(owner(&[&[c, "Playlist"], &["Updated 7 days ago"], &["View full playlist"]]), c);
+        }
+        assert_eq!(video(&[&["Lofi Girl"], &["5.3K watching"]]), is("Lofi Girl", "5.3K watching", ""));
+        assert_eq!(video(&[&["NBA"], &["No views", "Streamed 50 min ago"]]), is("NBA", "No views", "Streamed 50 min ago"));
+        assert_eq!(video(&[&["NBA"], &["Premieres 1/2/27, 5:00 PM"]]), is("NBA", "", "Premieres 1/2/27, 5:00 PM"));
+        // a channel's own page doesn't repeat its name
+        assert_eq!(video(&[&["1 view", "1 minute ago"]]), is("", "1 view", "1 minute ago"));
+        assert_eq!(owner(&[&["Playlist"], &["View full playlist"]]), "");
     }
 
     #[test]
