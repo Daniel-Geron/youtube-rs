@@ -460,6 +460,11 @@ impl Player {
         }
         let seq = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // muted by the last video's SponsorBlock segment, not by you: that ends with it
+            if st.sb_muted {
+                st.muted = false;
+                self.set("mute", json!(false));
+            }
             let keep = (st.speed, st.volume, st.muted, st.subs_on, st.loops, st.load_seq + 1, st.startup);
             // (the same video again, as after a quality change: its caption language stays)
             let chosen_sub = st.chosen_sub.take().filter(|(v, _, _)| v == id);
@@ -1216,7 +1221,8 @@ pub fn pick_sub(subs: &[(String, String, String, bool)]) -> Option<usize> {
 /// Skips (or mutes) SponsorBlock segments when playback crosses into them. Seeking into the
 /// middle of a segment yourself doesn't skip it.
 fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
-    if st.segments.is_empty() {
+    // (without segments there may still be a mute of theirs to end)
+    if st.segments.is_empty() && !st.sb_muted {
         return;
     }
     let mut in_mute = false;
@@ -1343,6 +1349,58 @@ vec4 hook() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A player whose commands arrive here instead of at mpv, muted by a segment of video "a".
+    fn muted_by_segment() -> (std::mem::ManuallyDrop<Player>, Receiver<Value>) {
+        let (tx, rx) = channel();
+        // (not dropped: that would delete the files of an app that's running)
+        let mut p = std::mem::ManuallyDrop::new(Player::new(0));
+        (p.started, p.cmd) = (true, tx.clone());
+        let seg = Segment { start: 1.0, end: 9.0, category: crate::ext::Category::Sponsor, action: "mute".into() };
+        {
+            let mut st = p.state.lock().unwrap();
+            st.video_id = "a".into();
+            st.segments = vec![(seg, SegAction::Skip)];
+            sponsorblock(&mut st, 1.0, 1.04, &tx);
+            st.muted = true; // (mpv says so)
+            assert!(st.sb_muted);
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [json!(["set_property", "mute", true])]);
+        (p, rx)
+    }
+
+    fn load_next(p: &mut Player) {
+        let opts = Options { captions: false, volume: 80.0, speed: 1.0, hwdec: false, screenshot_dir: ".".into() };
+        let pref = crate::store::Settings::default().stream_pref();
+        p.load("b", Some(std::path::Path::new("b.mp4")), 0.0, "", pref, &opts, vec![], Arc::new(|| {})).unwrap();
+    }
+
+    #[test]
+    fn a_segments_mute_ends_with_its_video() {
+        let (mut p, rx) = muted_by_segment();
+        load_next(&mut p);
+        assert!(rx.try_iter().any(|c| c == json!(["set_property", "mute", false])));
+        assert!(!p.snapshot(|s| s.muted || s.sb_muted));
+    }
+
+    #[test]
+    fn your_own_mute_stays() {
+        let (mut p, rx) = muted_by_segment();
+        p.state.lock().unwrap().sb_muted = false;
+        load_next(&mut p);
+        assert!(!rx.try_iter().any(|c| c[1] == "mute"));
+        assert!(p.snapshot(|s| s.muted));
+    }
+
+    #[test]
+    fn a_segments_mute_ends_when_the_segments_go() {
+        let (p, rx) = muted_by_segment();
+        p.set_segments(vec![]);
+        sponsorblock(&mut p.state.lock().unwrap(), 2.0, 2.04, &p.cmd);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [json!(["set_property", "mute", false])]);
+    }
+
     #[test]
     fn youtube_reason_drops_the_yt_dlp_prefix() {
         assert_eq!(super::youtube_reason("[youtube] jfKfPfyJRdk: This live stream recording is not available."), "This live stream recording is not available.");
