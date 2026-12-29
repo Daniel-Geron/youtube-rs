@@ -586,6 +586,21 @@ pub struct App {
     pub media_tried: bool,
 }
 
+/// What , and . do: alone they step a frame (mpv's command for it), with Shift (< and >) they
+/// change the speed by this much. Shift is asked about first: a check for the plain key takes
+/// the key with Shift held too.
+fn comma_period(i: &mut egui::InputState) -> (Option<&'static str>, Option<f64>) {
+    let (mut frame, mut quarter) = (None, None);
+    for (key, step, d) in [(Key::Comma, "frame-back-step", -0.25), (Key::Period, "frame-step", 0.25)] {
+        if i.consume_key(egui::Modifiers::SHIFT, key) {
+            quarter = Some(d);
+        } else if i.consume_key(egui::Modifiers::NONE, key) {
+            frame = Some(step);
+        }
+    }
+    (frame, quarter)
+}
+
 /// The speed shown in the video's corner: nothing at normal speed or with the overlay off.
 pub fn speed_label(on: bool, speed: f64) -> String {
     if on && (speed - 1.0).abs() >= 0.005 { format!("{speed:.2}×") } else { String::new() }
@@ -2843,11 +2858,9 @@ impl App {
         if pressed(Key::Home) {
             p.seek_to(0.0);
         }
-        if pressed(Key::Comma) {
-            p.command(json!(["frame-back-step"]));
-        }
-        if pressed(Key::Period) {
-            p.command(json!(["frame-step"]));
+        let (frame, quarter) = ctx.input_mut(comma_period);
+        if let Some(step) = frame {
+            p.command(json!([step]));
         }
         for (k, n) in [(Key::Num0, 0.0), (Key::Num1, 0.1), (Key::Num2, 0.2), (Key::Num3, 0.3), (Key::Num4, 0.4), (Key::Num5, 0.5), (Key::Num6, 0.6), (Key::Num7, 0.7), (Key::Num8, 0.8), (Key::Num9, 0.9)] {
             if pressed(k) {
@@ -2869,18 +2882,12 @@ impl App {
         if pressed(Key::X) {
             p.seek_by(step);
         }
-        let mut new_speed = None;
+        let mut new_speed = quarter.map(|d| speed + d);
         if pressed(Key::S) {
             new_speed = Some(speed - speed_step);
         }
         if pressed(Key::D) {
             new_speed = Some(speed + speed_step);
-        }
-        if shift(Key::Period) {
-            new_speed = Some(speed + 0.25);
-        }
-        if shift(Key::Comma) {
-            new_speed = Some(speed - 0.25);
         }
         if pressed(Key::R) {
             if (speed - 1.0).abs() < 0.001 {
@@ -3427,5 +3434,23 @@ mod order_tests {
         newest_first(&mut items);
         let ids: Vec<&str> = items.iter().map(|i| if let Item::Video(v) = i { v.id.as_str() } else { "" }).collect();
         assert_eq!(ids, ["e", "f", "c", "g", "a", "b", "h", "d"]);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn shift_makes_comma_and_period_change_the_speed() {
+        let press = |key: Key, modifiers: egui::Modifiers| {
+            let mut i = egui::InputState::default();
+            i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+            comma_period(&mut i)
+        };
+        assert_eq!(press(Key::Period, egui::Modifiers::SHIFT), (None, Some(0.25)));
+        assert_eq!(press(Key::Comma, egui::Modifiers::SHIFT), (None, Some(-0.25)));
+        assert_eq!(press(Key::Period, egui::Modifiers::NONE), (Some("frame-step"), None));
+        assert_eq!(press(Key::Comma, egui::Modifiers::NONE), (Some("frame-back-step"), None));
     }
 }
