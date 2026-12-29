@@ -1218,6 +1218,19 @@ pub fn pick_sub(subs: &[(String, String, String, bool)]) -> Option<usize> {
     find(&|l, a| l.starts_with("en") && !a).or_else(|| find(&|l, a| (l.starts_with("he") || l.starts_with("iw")) && !a)).or_else(|| find(&|l, _| wanted_lang(l)))
 }
 
+/// Where a skip to `end` should really go: segments that overlap (or follow on at once) are
+/// skipped along with it, as playback would land in the middle of them.
+fn skip_end(segments: &[(Segment, SegAction)], mut end: f64) -> f64 {
+    let further = |end: f64| {
+        let more = segments.iter().filter(|(s, a)| *a == SegAction::Skip && s.action == "skip" && s.start <= end && s.end > end);
+        more.map(|(s, _)| s.end).max_by(f64::total_cmp)
+    };
+    while let Some(e) = further(end) {
+        end = e;
+    }
+    end
+}
+
 /// Skips (or mutes) SponsorBlock segments when playback crosses into them. Seeking into the
 /// middle of a segment yourself doesn't skip it.
 fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
@@ -1227,14 +1240,17 @@ fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
     }
     let mut in_mute = false;
     let mut skip_to = None;
+    // watching one after all ("Unskip"): the ones it overlaps don't skip either, up to here
+    let watching = st.segments.iter().enumerate().filter(|(i, (s, _))| st.skipped.contains(i) && t >= s.start - 0.5 && t < s.end);
+    let watch_to = watching.map(|(_, (s, _))| skip_end(&st.segments, s.end)).fold(f64::NEG_INFINITY, f64::max);
     for (i, (seg, action)) in st.segments.iter().enumerate() {
         if *action != SegAction::Skip {
             continue;
         }
         if t < seg.start - 0.5 {
             // rewound before it: it may skip again
-            if let Some(p) = st.skipped.iter().position(|&s| s == i) {
-                st.skipped.swap_remove(p);
+            if seg.start > watch_to {
+                st.skipped.retain(|&s| s != i);
             }
             continue;
         }
@@ -1243,14 +1259,16 @@ fn sponsorblock(st: &mut State, prev: f64, t: f64, cmd: &Sender<Value>) {
         let played_in = prev < seg.start + 1.0 && (0.0..1.5).contains(&(t - prev));
         match seg.action.as_str() {
             "skip" if inside && !st.skipped.contains(&i) && played_in => {
-                skip_to = Some((i, seg.clone()));
+                skip_to = Some(seg.clone());
             }
             "mute" if t >= seg.start && t < seg.end => in_mute = true,
             _ => {}
         }
     }
-    if let Some((i, seg)) = skip_to {
-        st.skipped.push(i);
+    if let Some(mut seg) = skip_to {
+        seg.end = skip_end(&st.segments, seg.end);
+        let along = st.segments.iter().enumerate().filter(|(_, (s, a))| *a == SegAction::Skip && s.action == "skip" && s.end > t && s.start <= seg.end);
+        st.skipped.extend(along.map(|(i, _)| i));
         seek_trace(&format!("sponsorblock skip {prev:.2}/{t:.2} -> {:.2}", seg.end));
         st.seeking = Some(Instant::now());
         st.seek_sent = seg.end;
@@ -1345,6 +1363,57 @@ vec4 hook() {
 }
 "#;
     shader.replace("@WIDE", &wide).replace("@A", &format!("{a}"))
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    fn state(segs: &[(f64, f64, SegAction)]) -> State {
+        let seg = |&(start, end, a)| (Segment { start, end, category: crate::ext::Category::Sponsor, action: "skip".into() }, a);
+        State { segments: segs.iter().map(seg).collect(), ..Default::default() }
+    }
+
+    /// Plays from `t` to `to` a frame at a time, following skips. The skips made (from, to).
+    fn play(st: &mut State, mut t: f64, to: f64) -> Vec<(f64, f64)> {
+        let (tx, rx) = channel();
+        let mut skips = vec![];
+        while t < to {
+            let next = t + 0.04;
+            sponsorblock(st, t, next, &tx);
+            t = next;
+            for c in rx.try_iter().filter(|c: &Value| c[0] == "seek") {
+                let end = c[1].as_f64().unwrap();
+                skips.push((next.round(), end));
+                t = end;
+            }
+        }
+        skips
+    }
+
+    use SegAction::{Show, Skip as Auto};
+
+    #[test]
+    fn overlapping_segments_are_skipped_whole() {
+        assert_eq!(play(&mut state(&[(10.0, 20.0, Auto), (15.0, 30.0, Auto)]), 5.0, 40.0), [(10.0, 30.0)]);
+        // a chain, in any order, one inside another, and two with the same start
+        assert_eq!(play(&mut state(&[(28.0, 35.0, Auto), (15.0, 30.0, Auto), (10.0, 20.0, Auto), (12.0, 14.0, Auto)]), 5.0, 40.0), [(10.0, 35.0)]);
+        assert_eq!(play(&mut state(&[(10.0, 30.0, Auto), (10.0, 20.0, Auto)]), 5.0, 40.0), [(10.0, 30.0)]);
+    }
+
+    #[test]
+    fn other_segments_arent_skipped_along() {
+        assert_eq!(play(&mut state(&[(10.0, 20.0, Auto), (25.0, 30.0, Auto)]), 5.0, 40.0), [(10.0, 20.0), (25.0, 30.0)]);
+        assert_eq!(play(&mut state(&[(10.0, 20.0, Auto), (15.0, 30.0, Show)]), 5.0, 40.0), [(10.0, 20.0)]);
+    }
+
+    #[test]
+    fn unskip_plays_all_of_it_until_you_rewind() {
+        let mut st = state(&[(10.0, 20.0, Auto), (15.0, 30.0, Auto), (35.0, 38.0, Auto)]);
+        assert_eq!(play(&mut st, 5.0, 31.0), [(10.0, 30.0)]);
+        assert_eq!(play(&mut st, 10.0, 40.0), [(35.0, 38.0)]);
+        assert_eq!(play(&mut st, 5.0, 31.0), [(10.0, 30.0)]);
+    }
 }
 
 #[cfg(test)]
