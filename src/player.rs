@@ -34,6 +34,8 @@ pub struct Skip {
 pub struct State {
     pub video_id: String,
     pub time: f64,
+    /// where the video was opened at, until its first frame (`time` says 0 before that)
+    opened_at: Option<f64>,
     pub duration: f64,
     pub paused: bool,
     pub speed: f64,
@@ -99,6 +101,14 @@ pub struct State {
     seek_next: Option<f64>,
     /// where the seek in progress goes
     seek_sent: f64,
+}
+
+impl State {
+    /// Where to go on from when the video is opened again: also right while it's still loading,
+    /// or when it failed to.
+    pub fn resume_at(&self) -> f64 {
+        self.opened_at.unwrap_or(self.time)
+    }
 }
 
 /// How long a seek may take before we stop waiting for mpv to say it's done.
@@ -471,6 +481,7 @@ impl Player {
             *st = State {
                 chosen_sub,
                 video_id: id.to_string(),
+                opened_at: Some(start),
                 loading: true,
                 segments,
                 ytdl_format: format.to_string(),
@@ -1049,7 +1060,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                     // the direct stream failed: try again through yt-dlp, from where we were
                     st.fast = false;
                     crate::streams::forget(&st.video_id);
-                    let t = st.time;
+                    let t = st.resume_at();
                     let _ = cmd.send(json!(["set_property", "start", if t > 1.0 { format!("{t:.1}") } else { "none".into() }]));
                     load_ytdl(&st, &cmd);
                 } else if v.get("reason").and_then(Value::as_str) == Some("error") {
@@ -1078,7 +1089,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                     if let Some(pref) = st.pref.clone() {
                         st.relooked = true;
                         crate::streams::forget(&st.video_id);
-                        let t = st.time;
+                        let t = st.resume_at();
                         let (seq, id, format, paused) = (st.load_seq, st.video_id.clone(), st.ytdl_format.clone(), st.paused);
                         open_streams(state.clone(), cmd.clone(), wake.clone(), seq, id, pref, format, t, paused);
                     }
@@ -1196,6 +1207,7 @@ fn seek_trace(line: &str) {
 /// The first frame is up: note how long it took.
 fn started(st: &mut State) {
     st.loading = false;
+    st.opened_at = None;
     st.startup = st.load_started.map(|s| s.elapsed());
     if std::env::var_os("YT_TRACE").is_some() {
         let line = format!("{} {} {:?} (lookup {:?})
@@ -1484,5 +1496,63 @@ mod tests {
         assert!(!super::youtube_refused("[youtube] abc: Unable to download API page: HTTP Error 503: Service Unavailable"));
         assert!(!super::youtube_refused("[youtube] abc: Sign in to confirm you're not a bot"));
         assert!(!super::youtube_refused("no yt-dlp"));
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// A player that opened a video at 5:00. Its commands arrive here instead of at mpv.
+    fn opened_at_5_min() -> (std::mem::ManuallyDrop<Player>, Receiver<Value>) {
+        let (tx, rx) = channel();
+        // (not dropped: that would delete the files of an app that's running)
+        let mut p = std::mem::ManuallyDrop::new(Player::new(0));
+        (p.started, p.cmd) = (true, tx);
+        let opts = Options { captions: false, volume: 80.0, speed: 1.0, hwdec: false, screenshot_dir: ".".into() };
+        let pref = crate::store::Settings::default().stream_pref();
+        p.load("a", Some(std::path::Path::new("a.mp4")), 300.0, "", pref, &opts, vec![], Arc::new(|| {})).unwrap();
+        rx.try_iter().count();
+        (p, rx)
+    }
+
+    /// Has `reader` read these events from mpv.
+    fn mpv_says(p: &Player, name: &str, events: &[Value]) {
+        let path = std::env::temp_dir().join(format!("youtube-rs-test-{name}-{}", std::process::id()));
+        // (what it asks of mpv is written over the empty lines in front)
+        let text = "\n".repeat(8000) + &events.iter().map(|e| e.to_string() + "\n").collect::<String>();
+        std::fs::write(&path, text).unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        reader(f, p.state.clone(), p.cmd.clone(), Arc::new(|| {}));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn time(t: f64) -> Value {
+        json!({ "event": "property-change", "name": "time-pos", "data": t })
+    }
+
+    #[test]
+    fn a_loading_video_keeps_its_place() {
+        let (p, _rx) = opened_at_5_min();
+        assert_eq!(p.snapshot(|s| (s.loading, s.resume_at())), (true, 300.0));
+        // the video before may still say where it was
+        mpv_says(&p, "late", &[time(42.0)]);
+        assert_eq!(p.snapshot(|s| (s.loading, s.resume_at())), (true, 300.0));
+        // once it plays, it's where it plays
+        mpv_says(&p, "plays", &[json!({ "event": "start-file" }), time(300.0), time(301.0)]);
+        assert_eq!(p.snapshot(|s| (s.loading, s.resume_at())), (false, 301.0));
+    }
+
+    #[test]
+    fn a_failed_video_keeps_its_place() {
+        let (p, rx) = opened_at_5_min();
+        p.state.lock().unwrap().fast = true;
+        let failed = json!({ "event": "end-file", "reason": "error", "file_error": "loading failed" });
+        // the direct stream fails: yt-dlp's goes on from there
+        mpv_says(&p, "direct", &[json!({ "event": "start-file" }), failed.clone()]);
+        assert!(rx.try_iter().any(|c| c == json!(["set_property", "start", "300.0"])));
+        // that fails too: so does Retry
+        mpv_says(&p, "yt-dlp", &[json!({ "event": "start-file" }), failed]);
+        assert_eq!(p.snapshot(|s| (s.error.is_some(), s.resume_at())), (true, 300.0));
     }
 }

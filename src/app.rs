@@ -1772,7 +1772,7 @@ impl App {
 
     pub fn reload_current(&mut self) {
         let Some(now) = &self.now else { return };
-        let t = self.player.as_ref().map(|p| p.snapshot(|s| s.time)).unwrap_or(0.0);
+        let t = self.player.as_ref().map(|p| p.snapshot(|s| s.resume_at())).unwrap_or(0.0);
         let (v, list) = (now.video.clone(), now.list.clone());
         let segs = now.segments.clone();
         self.play(v, Some(t), list);
