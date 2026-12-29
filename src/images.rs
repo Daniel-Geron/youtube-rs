@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -53,15 +54,50 @@ enum Entry {
     Loading,
     /// the texture, the frame it was last used, and when it arrived (ui time, for fading in)
     Ready(TextureHandle, u64, f64),
-    Failed,
+    /// no picture there; or, with a time, the connection failed: asked for again after it
+    Failed(Option<Instant>),
+}
+
+/// How long after a failed connection a picture is asked for again.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// What became of a picture that was asked for.
+enum Got {
+    Image(ColorImage),
+    /// there's none, or it can't be read
+    Nothing,
+    /// the connection or the server failed
+    Offline,
+    /// the pool dropped the request for newer ones
+    Dropped,
+}
+
+/// A picture being fetched. However that ends, `Images` hears of it: also when the pool drops
+/// the request, which would otherwise count as loading forever.
+struct Request {
+    url: String,
+    tx: Sender<(String, Got)>,
+    got: Got,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        let _ = self.tx.send((std::mem::take(&mut self.url), std::mem::replace(&mut self.got, Got::Dropped)));
+    }
+}
+
+/// Whether a failed download is worth another try: no connection, or a server that's down or
+/// busy; not "there's no such picture".
+fn passing(e: &str) -> bool {
+    !e.starts_with("HTTP ") || e.starts_with("HTTP 5") || e == "HTTP 429"
 }
 
 pub struct Images {
     ctx: egui::Context,
     pool: Pool,
     map: HashMap<String, Entry>,
-    tx: Sender<(String, Option<ColorImage>)>,
-    rx: Receiver<(String, Option<ColorImage>)>,
+    tx: Sender<(String, Got)>,
+    rx: Receiver<(String, Got)>,
     frame: u64,
     glows: HashMap<String, Option<Arc<Glow>>>,
     gtx: Sender<(String, Option<Glow>)>,
@@ -171,21 +207,26 @@ impl Images {
                 *used = frame;
                 return Some(t.clone());
             }
+            Some(Entry::Failed(Some(again))) if *again <= Instant::now() => {}
             Some(_) => return None,
             None => {}
         }
         self.map.insert(url.to_string(), Entry::Loading);
-        let (url, tx, ctx) = (url.to_string(), self.tx.clone(), self.ctx.clone());
+        let mut req = Request { url: url.to_string(), tx: self.tx.clone(), got: Got::Dropped };
+        let ctx = self.ctx.clone();
         self.pool.push(move || {
-            let path = cache_path(&url);
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => Some(b),
-                Err(_) => crate::yt::get_bytes(&url).ok().inspect(|b| {
+            let path = cache_path(&req.url);
+            let bytes = std::fs::read(&path).or_else(|_| {
+                crate::yt::get_bytes(&req.url).inspect(|b| {
                     let _ = std::fs::write(&path, b);
-                }),
+                })
+            });
+            req.got = match bytes {
+                Ok(b) => decode(&b, max_w).map_or(Got::Nothing, Got::Image),
+                Err(e) if passing(&e) => Got::Offline,
+                Err(_) => Got::Nothing,
             };
-            let img = bytes.and_then(|b| decode(&b, max_w));
-            let _ = tx.send((url, img));
+            drop(req);
             ctx.request_repaint();
         });
         None
@@ -275,8 +316,9 @@ impl Images {
         }
     }
 
+    /// There's no such picture, or not right now (false again once it's time for another try).
     pub fn failed(&self, url: &str) -> bool {
-        matches!(self.map.get(url), Some(Entry::Failed))
+        matches!(self.map.get(url), Some(Entry::Failed(again)) if again.is_none_or(|t| t > Instant::now()))
     }
 
     /// Call once per frame: uploads finished images and frees ones off screen for a while.
@@ -289,10 +331,21 @@ impl Images {
             self.glows.insert(url, g.map(Arc::new));
         }
         let now = self.ctx.input(|i| i.time);
-        while let Ok((url, img)) = self.rx.try_recv() {
-            let e = match img {
-                Some(img) => Entry::Ready(self.ctx.load_texture(&url, img, TextureOptions::LINEAR), self.frame, now),
-                None => Entry::Failed,
+        while let Ok((url, got)) = self.rx.try_recv() {
+            let e = match got {
+                Got::Image(img) => Entry::Ready(self.ctx.load_texture(&url, img, TextureOptions::LINEAR), self.frame, now),
+                Got::Nothing => Entry::Failed(None),
+                Got::Offline => {
+                    // (a frame then, so that what's still on screen asks again)
+                    self.ctx.request_repaint_after(RETRY + Duration::from_millis(50));
+                    Entry::Failed(Some(Instant::now() + RETRY))
+                }
+                // asked for again if it's (back) on screen
+                Got::Dropped => {
+                    self.map.remove(&url);
+                    self.ctx.request_repaint();
+                    continue;
+                }
             };
             self.map.insert(url, e);
         }
@@ -304,8 +357,59 @@ impl Images {
             self.map.retain(|_, e| match e {
                 Entry::Ready(_, used, _) => frame - *used < 30,
                 Entry::Loading => true,
-                Entry::Failed => true,
+                Entry::Failed(_) => true,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Images whose pool has no threads: requests stay in its queue.
+    fn images() -> Images {
+        Images::new(&egui::Context::default(), Pool::new(0))
+    }
+
+    fn queued(im: &Images) -> usize {
+        im.pool.q.0.lock().unwrap().len()
+    }
+
+    #[test]
+    fn a_dropped_request_is_asked_for_again() {
+        let mut im = images();
+        for i in 0..301 {
+            im.get(&format!("test:{i}"), 10);
+        }
+        assert_eq!(queued(&im), 300);
+        im.poll();
+        assert!(!im.map.contains_key("test:0") && im.map.contains_key("test:1"));
+        im.get("test:0", 10);
+        assert!(matches!(im.map.get("test:0"), Some(Entry::Loading)));
+    }
+
+    #[test]
+    fn a_failed_connection_is_tried_again_later() {
+        let mut im = images();
+        im.tx.send(("test:a".into(), Got::Offline)).unwrap();
+        im.poll();
+        im.get("test:a", 10);
+        assert!(im.failed("test:a") && queued(&im) == 0, "not at once");
+        im.map.insert("test:a".into(), Entry::Failed(Some(Instant::now())));
+        assert!(!im.failed("test:a"));
+        im.get("test:a", 10);
+        assert_eq!(queued(&im), 1);
+    }
+
+    #[test]
+    fn a_missing_picture_stays_missing() {
+        let mut im = images();
+        im.tx.send(("test:a".into(), Got::Nothing)).unwrap();
+        im.poll();
+        im.get("test:a", 10);
+        assert!(im.failed("test:a") && queued(&im) == 0);
+        assert!(!passing("HTTP 404") && !passing("HTTP 204"));
+        assert!(passing("HTTP 503") && passing("HTTP 429") && passing("io: Connection refused"));
     }
 }
