@@ -2737,11 +2737,9 @@ impl App {
         }
     }
 
+    /// The page an answer is for: the one on screen, or one left with a click, Back or Forward.
     fn find_page(&mut self, pred: impl Fn(&Page) -> bool) -> Option<&mut Page> {
-        if pred(&self.page) {
-            return Some(&mut self.page);
-        }
-        self.back.iter_mut().rev().find(|p| pred(p))
+        page_in(&mut self.page, &mut self.back, &mut self.forward, pred)
     }
 
     // ------------------------------------------------------------------ keyboard
@@ -3308,6 +3306,25 @@ pub fn newest_first(items: &mut [Item]) {
         }
         _ => (1, 0),
     });
+}
+
+fn page_in<'a>(page: &'a mut Page, back: &'a mut [Page], forward: &'a mut [Page], pred: impl Fn(&Page) -> bool) -> Option<&'a mut Page> {
+    std::iter::once(page).chain(back.iter_mut().rev()).chain(forward.iter_mut().rev()).find(|p| pred(p))
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn answers_reach_pages_left_with_back() {
+        let list = |more_seq| Page::Playlist(PlaylistPage { id: String::new(), data: None, seq: 0, loading: false, more_seq, error: None });
+        let (mut page, mut back, mut forward) = (Page::Home, vec![list(1)], vec![list(2)]);
+        let mut has = |seq| page_in(&mut page, &mut back, &mut forward, |p| matches!(p, Page::Playlist(l) if l.more_seq == seq)).is_some();
+        assert!(has(1), "in the back list");
+        assert!(has(2), "in the forward list");
+        assert!(!has(3));
+    }
 }
 
 #[cfg(test)]
