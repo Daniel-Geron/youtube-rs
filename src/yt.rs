@@ -1763,6 +1763,26 @@ pub enum Link {
     Playlist(String),
 }
 
+/// The seconds in a link's start time: "90", "90s", "1m30s" or "1h2m3s". 0 if it isn't one.
+fn link_time(t: &str) -> f64 {
+    let (mut total, mut num) = (0.0, String::new());
+    for c in t.chars() {
+        let unit = match c.to_ascii_lowercase() {
+            '0'..='9' | '.' => {
+                num.push(c);
+                continue;
+            }
+            'h' => 3600.0,
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return 0.0,
+        };
+        total += num.parse::<f64>().unwrap_or(0.0) * unit;
+        num.clear();
+    }
+    total + num.parse::<f64>().unwrap_or(0.0)
+}
+
 pub fn parse_link(input: &str) -> Option<Link> {
     let s = input.trim();
     let is_id = is_video_id;
@@ -1774,7 +1794,9 @@ pub fn parse_link(input: &str) -> Option<Link> {
     let (host_path, query) = url.split_once('?').unwrap_or((url, ""));
     let path = host_path.split_once('/').map(|(_, p)| p).unwrap_or("");
     let q = |key: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{key}="))).map(|v| v.split('#').next().unwrap_or("").to_string());
-    let t = q("t").map(|t| t.trim_end_matches('s').parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+    // (older links have it after a #, embedded players' call it "start")
+    let hash = || url.split_once('#').and_then(|(_, h)| h.split('&').find_map(|kv| kv.strip_prefix("t="))).map(str::to_string);
+    let t = q("t").or_else(hash).or_else(|| q("start")).map_or(0.0, |t| link_time(&t));
     if host_path.to_lowercase().starts_with("youtu.be") {
         let id: String = path.chars().take(11).collect();
         return is_id(&id).then(|| Link::Video { id, t, list: q("list") });
@@ -2056,6 +2078,22 @@ not 3:00 a chapter
         assert_eq!(c, vec![(0.0, "Intro".into()), (90.0, "Part one".into()), (725.0, "Part two".into()), (3723.0, "End".into())]);
         assert!(description_chapters("0:00 a
 1:00 b").is_empty());
+    }
+
+    #[test]
+    fn links_start_where_they_say() {
+        let at = |link: &str| match parse_link(link) {
+            Some(Link::Video { id, t, .. }) if id == "dQw4w9WgXcQ" => t,
+            other => panic!("{link}: {other:?}"),
+        };
+        for (t, want) in [("90", 90.0), ("90s", 90.0), ("1m30s", 90.0), ("1m30", 90.0), ("2m", 120.0), ("1h2m3s", 3723.0), ("1H", 3600.0), ("", 0.0), ("soon", 0.0), ("inf", 0.0)] {
+            assert_eq!(at(&format!("https://youtu.be/dQw4w9WgXcQ?t={t}")), want, "{t}");
+            assert_eq!(at(&format!("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t={t}&list=PL123")), want, "{t}");
+            assert_eq!(at(&format!("https://www.youtube.com/watch?v=dQw4w9WgXcQ#t={t}")), want, "{t}");
+        }
+        assert_eq!(at("https://youtu.be/dQw4w9WgXcQ#t=1m30s"), 90.0);
+        assert_eq!(at("https://www.youtube.com/embed/dQw4w9WgXcQ?start=90"), 90.0);
+        assert_eq!(at("https://youtu.be/dQw4w9WgXcQ"), 0.0);
     }
 
     #[test]
